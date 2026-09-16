@@ -1,0 +1,25 @@
+==>in kernel a platform bus is a pseudo-bus for devices that have no standard enumeration mechanism, this is the most common abstraction for SOC peripherals
+	- a platform driver is the software that manages a platform device, and is matched by compatible string from device tree.
+	- a platform device represents a hardware block that isn't self-discoverable, it describes the hardware resources like I/O memory, irq, dma channels,...
+		struct platform {
+			const char *name;
+			int id;
+			struct device *dev;
+			u32 num_resources;
+			struct resource *resource;
+		};
+
+==> a device driver is the interface between the os and peripheral hardware device, driver code runs at OS privilage in kernel space.
+==> for a userspace app to gain access to underlying driver with in the kernel, an I/O mechanism is employed
+	- driver sets up a special file a device file/node in /dev dir, this device file serves as and entry point into the driver
+	- kernel distinguishes the device files(char/block) by using attributes file type, major:minor pair in device file inode structure
+	- major:minor number pair is an unsigned 32bit field in inode, a bitmask MSB 12bits represents major and remaining 20bits minor
+	- major number represents a class of device (keyboard, mouse, joystic, scsi disk...)
+	- minor is interpreted by driver and id totally left to driver author wether to represent a physical or a logical instance of a device
+		or to represent a functionality(SCSI#major8 uses minor as partitions)
+	- kernel do interpret minors in misc driver(#major10) case as 2nd level-majors
+	- kernel can support 4k majors and 1M minors per major
+
+==> unlike char devices, block devices have the capability to be mounted and thus user-accesible filesystem.
+
+
