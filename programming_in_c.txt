@@ -1,0 +1,40 @@
+
+==> Generic/void pointer typeless pointer that can hold the address of any data type. It must be explicitly cast to the appropriate type before dereferencing.
+==> dangling pointer is any pointer that still holds an address whose target is **no longer valid**. Three classic causes
+	**Memory freed** — `free(ptr)` called but `ptr` not reset to `NULL`.
+	**Variable goes out of scope** — pointer to a local variable that no longer exists.
+	**Function returns address of a local variable** — the local is destroyed on return.
+
+==> type qualifiers, these affect how the compiler treats the object in expressions. these don't change type's size or range
+	- const
+	- restrict
+	- volatile
+	- _Atomic (c11)
+	- constexpr (c23)
+
+==> fork()
+	- child's pid is return in parent process, and 0 is returned in child. on error -1 will be returned in parent an no child process is created.
+	- initially both process's memory is same except for the non-inheritable item.(pending tables, memory locks, timers, fd table,...)
+	- the child process isn't fully shared, physical pages are shared and marked readonly, a write triggers permission fault, then kernel allocates a new page frame, 
+		copies the page, update the PTE, marks it writable, and replays the instruction.
+
+==> CoW - physical pages are shared between parent and child initially. a copy of page is made when either process writes to shared page.
+	Demand paging - 
+
+==> All of the except SIGKILL (9) and SIGSTOP (19).	These two cannot be caught, blocked, or ignored — the kernel handles them directly without ever returning control to the process.
+==> A function is async-signal-safe if it can be called from a signal handler at any moment without corrupting the program's state, write(), _exit(), signal(), sigaction(), sigprocmask(), etc. thread-safe ≠ async-signal-safe, printf is thread-safe but is not async-signal-safe
+==> Why can't you printf in a handler?
+	- Signal arrives while printf is mid-execution (buffer in inconsistent state) → handler calls printf again
+		-- The handler's printf tries to acquire the same internal mutex that the interrupted printf already holds → deadlock (same thread, non-reentrant lock)
+	- Signal arrives between buffer operations
+	 	-- The handler's printf corrupts the buffer state that the outer printf expects → data corruption / undefined behaviour
+
+==> Reentrant -  function can be interrupted mid-execution and safely called again (re-entered) before its first invocation finishes — without corrupting state
+	Violation: -- Uses global or static mutable variables
+			   -- Returns a pointer to static storage
+			   -- Calls a non-reentrant function internally
+==> 
+
+
+
+
