@@ -23,3 +23,84 @@
 ==> unlike char devices, block devices have the capability to be mounted and thus user-accesible filesystem.
 
 
+
+Memory Mangament Essentials
+==> the VM split. virtual memory is split into userspace and virtual space for:
+	- fast context switching,
+	- to avoid expensive TLB flushing
+    the typical split will be user:kernel, 3:1 GB on 32bit system, 2:2 GB on 64bit system, can be configured at build time.
+	- PAGE_OFFSET macro represents the Kernel Virtual Addresspaace beginning. 0xc000 0000 for 3:4 split on 32bit arch
+
+==> the virtual address is not an absolute value(offset from 0). it's a bit mask that's designed for and interpreted by MMU
+==> on a 32bit arch, the available bits are divided into Page Global Directory(PGD), Page Table Entry(PTE) and offset, these become the indices to physical RAM via MMU
+==> on a 64bit arch, even wit 48bit addressing, there will be more fields within the virtual address bitmask
+
+	  63             48,47           39,38            30,29            21,20            12,11              0
+	 <---------------><---------------><---------------><---------------><---------------><--------------->
+	 Kva:111......111 |      PGD       |     PUD       |       PMD      |      PTE       |    offset      |
+	 Uva:000......000 |________________|_______________|________________|________________|________________|
+	  /_______________/________________/_______________/________________/________________/________________/
+         /    16bits     /     9bits      /      9bits    /     9bits      /     9bits      /    12bits      /
+
+				virtual address breakup of intel x86_64 with 4KB pages
+
+==> every process alive has a set of paging tables that maps the virtual pages to physical(page frames); paging talbes come into play when a virtual address is accessed
+==> the OS creates and manipulates the paging talbes of each process as well as kernel; the toolchain(compiler/linker) generates virutual addresses
+==> the MMU performs the runtime address translation, translating a given virtual address to physical.
+	- first code/data being worked upon might already be residing within the on-chip cpu caches (L1/L2/L3/...); this is checked first, if this is indeed the case we have a cache hist;
+	- if not we have cache miss(expensive), so we go for is virtual address already translated? Look up the cpu Translation Lookaside Buffer(TLB). if translation is present, we have a TLB hit and have a physical address cached within TLB. if not TLB miss(expensive)
+
+
+
+
+
+
+K=/opt/openwrt25/build_dir/target-mipsel_24kc_glibc/linux-ramips_mt7621/linux-6.12.94
+PATH="/opt/openwrt25/staging_dir/toolchain-mipsel_24kc_gcc-14.3.0_glibc/bin:$PATH" \
+STAGING_DIR=/opt/openwrt25/staging_dir \
+make -C $K ARCH=mips CROSS_COMPILE=mipsel-openwrt-linux-gnu- M=$PWD modules
+
+filesystem:
+==> why not just a "block driver"
+	- block driver only knows read/write to block it has no concept of files, names, directories, permissions, the fs is the layer that adds on top of this raw block driver and does these
+
+==> need of filesystem to run a system:
+	1. to load it's own module --> read from disk(ext4)
+	2. Expose kernel state to userspace --> procfs/sysfs
+	3. provide /tmp, /dev/shm, /run --> tmpfs (backed by RAM)
+
+			read(fd, buf, 4096)
+                    │
+                    ▼
+              ┌───────────┐
+              │    VFS    │  ← the CONTRACT (abstract interface)
+              └─────┬─────┘
+                    │  dispatches to whoever is mounted here
+        ┌───────────┼───────────┬──────────────┐
+        ▼           ▼           ▼              ▼
+      ext4        tmpfs       procfs       overlayfs
+ 	 (disk)       (RAM)      (generated)   (stacks others)
+        │           │           │
+        ▼           │           │
+   block layer      │           │
+        │           │           │
+        ▼           │           │
+   nvme/sd driver   │           │
+        │           │           │
+        ▼           ▼           ▼
+     SSD/NVMe     RAM pages    kernel structs
+
+==> a filesystem is a kernel plugin that knows how to organize named data on some backing store (or no store at all). It's not a driver — it's a policy layer that sits above the block driver.
+==> a filesystem is kernel module that implements the VFS interface - it defines how named data is organized and retrieved from a backing store. the backing store can be disk(ext4), RAM(tmpfs), other filesystems stacked(overlayfs) or no store at all.
+==> VFS is the abstraction that makes them all look the same to userspace via open/read/write.
+==> VFS is set of function pointer tables:
+		file_operations -- what you can do with an open file(read, write, mmap, ioctl)
+		inode_operations -- what you can do to path(lookup, create, unlink, rename)
+		address_space_operations -- how to map/dirty/writeback pages(readpage, writepage, bmap)
+		super_operations -- how to mount/unmount/statfs the fs
+
+==> for userspace syscall shm_open() a posix shared memory object is created in the kernel, which then appears as a file in a dedicated tmpfs /dev/shm
+	- the file appears as /dev/shm/<file name>, with kernel persistence
+
+
+
