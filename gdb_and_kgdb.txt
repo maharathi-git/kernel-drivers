@@ -1,0 +1,43 @@
+
+
+GNU Debuuger (GDB)
+ - enbale the gdb in menuconfig
+
+ - on device enter into gdb menu with process id and executable compiled with debug info enabled
+ - and use gdb commands to start the prgram
+ -  break inserts break point at specified location/line/function....
+ - inspect the stack backtrace with bt
+ - inspect the stack frame
+ - inspect the cpu regs
+ - for multithreaded programs use - set follow-fork-mode child
+ 								  - set detach-on-fork off
+
+ - to analyze coredumps enable coredumps in kernel menu, write the coredump pattern to fs
+
+ Kernel GDB
+ - enable KGDB in kernel menuconfig, for some arch FPU should be enabled
+ - under kernel hacking
+ 	-- CONFIG_MAGIC_SYSRQ=y
+ 	-- CONFIG_KGDB=y
+ 	-- CONFIG_KGDB_SERIAL_CONSOLE=y
+ 	-- CONFIG_KGDB_KDB=y
+ 	-- CONFIG_KDB_KEYBOARD=y
+ 	-- CONFIG_FRAME_POINTER=y (for some arch optional)
+ 	-- CONFIG_DEBUG_INFO=y
+ 	-- CONFIG_KALLSYMS=y
+ 	-- CONFIG_KALLSYMS_ALL=y
+
+ 		bt          # backtrace of current task
+		bta         # backtrace of all tasks
+		ps          # process list
+		md <addr>   # memory dump
+		rd          # registers
+		go          # continue execution
+		reboot      # force reboot
+		sr <cmd>    # run a SysRq command from inside KDB
+		help        # list everything
+
+
+ ==> 	#echo 1 > /proc/sys/kernel/sysrq (enable all features)
+	 	#echo ttyS0 > /sys/module/kgdboc/parameters/kgdboc
+	 	#echo g > /proc/sysrq-trigger	(soft entry)

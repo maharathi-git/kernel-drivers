@@ -74,7 +74,7 @@ char *my_strstr(const char *h, const char *n)
 		return (char *)h;
 	for (; *h; h++) {
 		const char *a = h, *b = n;
-		while (*a && *b && *a++ = *b++);
+		while (*a && *b && *a++ == *b++);
 		if (!(*b))
 			return (char *)h;
 	}
