@@ -55,6 +55,25 @@ Memory Mangament Essentials
 
 
 
+
+__get_free_page()		#define __get_free_page(gfp_mask) __get_free_pages((gfp_mask), 0)
+__get_free_pages()		unsigned long __get_free_pages(gfp_t gfp_mask, unsigned int order)
+get_zeroed_page() 		unsigned long get_zeroed_page(gfp_t gfp_mask);
+alloc_page()			#define alloc_page(gfp_mask) \
+								alloc_pages(gfp_msk, 0)
+alloc_pages()			struct page *alloc_pages(gfp_t gfp_mask, unsigned int order);
+
+
+
+
+
+
+
+
+
+
+
+
 K=/opt/openwrt25/build_dir/target-mipsel_24kc_glibc/linux-ramips_mt7621/linux-6.12.94
 PATH="/opt/openwrt25/staging_dir/toolchain-mipsel_24kc_gcc-14.3.0_glibc/bin:$PATH" \
 STAGING_DIR=/opt/openwrt25/staging_dir \
@@ -101,6 +120,14 @@ filesystem:
 
 ==> for userspace syscall shm_open() a posix shared memory object is created in the kernel, which then appears as a file in a dedicated tmpfs /dev/shm
 	- the file appears as /dev/shm/<file name>, with kernel persistence
+
+
+
+
+
+
+
+
 
 
 
