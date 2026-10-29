@@ -153,3 +153,5 @@ make -C $K ARCH=mips CROSS_COMPILE=mipsel-openwrt-linux-gnu- M=$PWD modules
 **insmod** is a low level loader that inserts a single module file directly into the kernel by its full path, with no dependency resolution
 
 **modprobe** is a higher level wrapper that loads module by name from /lib/modules/$(unam -r)/, automatically resolving(via modules.dep by depmod) and loading all dependencies first
+
+

@@ -1,2 +1,0 @@
-==> every cpu has dedicated idle thread(swapper/n), which runs when no other thread wants to.
-==> the main thread's current->mm is pointer to type mm_struct and represents the entire userspace mapping, for a kernel thread this has to be NULL
