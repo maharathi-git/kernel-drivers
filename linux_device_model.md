@@ -1,7 +1,5 @@
 # Linux Device Model (LDM)
 
-## Overview
-
 Among its many features, LDM creates a complex hierarchical tree unifying system components, peripheral devices, and their drivers. This tree is exposed to userspace via the **sysfs** pseudo-filesystem mounted at `/sys`.
 
 ## Major Components
