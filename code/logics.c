@@ -139,4 +139,27 @@ int removeDuplicates(char *str) {
     str[write] = 0;
     return write;
 }
+
+unsigned int reverseBits(unsigned int n) {
+    unsigned int res = 0;
+    for (int i = 0; i < 32; i++) {
+        res = (res << 1) | (n & 1);
+        n >>= 1;
+    }
+    return res;
+}
+
+unsigned int rotateLeft(unsigned int n, int k) {
+    k %= 32;
+    if (!k) return n;
+    return (n << k) | (n >> (32 - k));
+    return 0;
+}
+
+unsigned int rotateRight(unsigned int n, int k) {
+    k %= 32;
+    if (!k) return n;
+    return (n >> k) | (n << (32 - k));
+    return 0;
+}
 `
