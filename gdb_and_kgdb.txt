@@ -20,7 +20,7 @@ GNU Debuuger (GDB)
  	-- CONFIG_MAGIC_SYSRQ=y
  	-- CONFIG_KGDB=y
  	-- CONFIG_KGDB_SERIAL_CONSOLE=y
- 	-- CONFIG_KGDB_KDB=y
+ 	-- CONFIG_KGDB_KDB=yl
  	-- CONFIG_KDB_KEYBOARD=y
  	-- CONFIG_FRAME_POINTER=y (for some arch optional)
  	-- CONFIG_DEBUG_INFO=y

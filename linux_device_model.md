@@ -35,13 +35,61 @@ The kernel framework it registers with depends on the type of device:
 
 > Registering with a specialized kernel framework makes the driver author's job a lot easier — the kernel provides helper routines that take care of I/O details, etc.
 
-## File Operations (`fops`)
+## File Operations (`f_ops`)
 
-The `file_operations` structure (`fops`) represents all the possible file-related operations that could be issued on a device file, such as:
+The `file_operations` structure (`f_ops`) represents all the possible file-related operations that could be issued on a device file, such as:
 
 - `open`
 - `release`
 - `read`
 - `write`
 - `ioctl_unlocked`
+
+	`
+	static const int file_operations fops_dev = {
+		.open = open_dev,
+		.release = release_dev,
+		.read = read_dev,
+		.write = write_dev,
+	};
+	static struc platform_device hello_dev = {
+		...
+	.fops = fops_dev,  /* connect to the drivers functionality*/
+		...
+	};
+	`
+when a userspace process opens device file and invokes, say `read`, the kernel VFS layer will follow the pointers(`filp->f_ops->open()`) and invokes the function, `read_dev()`, handing over the control to the driver.
+we don't need to populate the every member of `f_ops`. if a userspace process tries to access invoke unsupported method, VFS will detect the method pointer as NULL and returns a negetive integer, and glibc will multiply it by -1 and calling userspace errno is set
+
+`
+static int open_dev(struct inode *inode, struct file *filp)
+{
+	char *buf = kzalloc(PATH_MAX, GFP_KERNEL);
+	if (unlikely(!buf))
+		return -ENOMEM;
+	PRINT_CTX();
+	pr_info("opening '%s' now; wrt to open file: f_flags = 0x%x\n",
+		file_path(filp, buf, PATH_MAX), filp->flags);
+		kfree(buf);
+		return nonseekable_open(inode, filp);
+}
+`
+
+the `open()` syscal from userspace on the device file should succeed. now the userspace process will have a valid fd to handle the opened file. upon `read()` from userspace will now invoke the drivers `read_dev()`
+`
+static ssize_t read_dev(struct file *filp, char __user *buf, size_t n, loff_t *off)
+{
+	pr_info("to read %zd bytes\n", n);
+	retrun n;
+}
+`
+
+`
+#include <linux/uaccess.h>
+unsigned long copy_to_user(void __user *to, const void *from, unsigned long n);
+unsigned long copy_from_user(void *to, const void __user *from, unsigned long n);
+`
+
+
+
 
