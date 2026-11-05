@@ -1,3 +1,21 @@
+==> critical section: is the code path that is possibly concurrent i.e.,
+	*) there exists a possibility that it can run in parallel,
+	*) that it works upon shared writable data
+
+==> if two or more threads can execute a critical sections code concurrently then it is a bug or a defect often referred to as race condition/data race.
+
+
+
+==> Linux Kernel Memory Model (LKMM):
+	*) plain accesss: access to memory via 'C' language statements
+	*) marked access: these are special access, designed to implicitlu guarantee atomicity
+		--> loads via READ_ONCE()
+		--> stores via WRITE_ONCE()
+		--> atomic, refcount, ...
+
+
+
+
 ==>in kernel a platform bus is a pseudo-bus for devices that have no standard enumeration mechanism, this is the most common abstraction for SOC peripherals
 	- a platform driver is the software that manages a platform device, and is matched by compatible string from device tree.
 	- a platform device represents a hardware block that isn't self-discoverable, it describes the hardware resources like I/O memory, irq, dma channels,...

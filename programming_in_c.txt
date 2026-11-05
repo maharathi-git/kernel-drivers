@@ -4,6 +4,8 @@
 	**Memory freed** — `free(ptr)` called but `ptr` not reset to `NULL`.
 	**Variable goes out of scope** — pointer to a local variable that no longer exists.
 	**Function returns address of a local variable** — the local is destroyed on return.
+==> a wild pointer is any pointer that has been declared but not initialized before its first use
+
 
 ==> type qualifiers, these affect how the compiler treats the object in expressions. these don't change type's size or range
 	- const
@@ -11,6 +13,8 @@
 	- volatile
 	- _Atomic (c11)
 	- constexpr (c23)
+
+// <-------endianess check------->
 
 ==> fork()
 	- child's pid is return in parent process, and 0 is returned in child. on error -1 will be returned in parent an no child process is created.
@@ -35,6 +39,1192 @@
 			   -- Calls a non-reentrant function internally
 ==> 
 
+
+
+
+
+Here's the revision material, in priority order. Since you know most of the basics, I've focused on what you said you forgot or missed. With about 4 hours left, spend roughly 45 min on C gotchas, 45 min on data structures and tricky questions, 60 min on kernel/driver/DMA, and 45 min on protocols and architecture. Then rest.
+
+---
+
+## 1. C fundamentals
+
+### Operator precedence (high → low)
+| Level | Operators | Associativity |
+|---|---|---|
+| 1 | `()` `[]` `->` `.` `x++` `x--` | L→R |
+| 2 | `!` `~` `++x` `--x` unary `+ -` `*` (deref) `&` `sizeof` `(cast)` | R→L |
+| 3 | `* / %` | L→R |
+| 4 | `+ -` | L→R |
+| 5 | `<< >>` | L→R |
+| 6 | `< <= > >=` | L→R |
+| 7 | `== !=` | L→R |
+| 8 | `&` | L→R |
+| 9 | `^` | L→R |
+| 10 | `\|` | L→R |
+| 11 | `&&` | L→R |
+| 12 | `\|\|` | L→R |
+| 13 | `?:` | R→L |
+| 14 | `= += -= <<=` etc. | R→L |
+| 15 | `,` | L→R |
+
+**Mnemonic:** Unary > Arithmetic > Shift > Relational > Equality > Bitwise (& ^ |) > Logical (&& ||) > Ternary > Assignment > Comma.
+
+**Classic traps:**
+- `if (x & MASK == 0)` parses as `x & (MASK == 0)`. Always write `(x & MASK) == 0`.
+- `1 << 2 + 3` is `1 << 5`, because `+` binds tighter than `<<`.
+- `*p++` is `*(p++)`: it derefs the old pointer, then increments the pointer.
+- `(*p)++` increments the value.
+- `*++p` increments the pointer first, then derefs.
+- `a = b, c` is `(a = b), c`.
+- `i = i++ + ++i` is undefined behaviour (no sequence point).
+- `&&` and `||` short-circuit: `if (p && p->x)` is safe.
+
+### Structure padding and reordering
+Each member is aligned to its own size, and the struct size is padded to a multiple of its largest member's alignment.
+
+```c
+struct A { char a; int b; char c; };   // 1+3pad +4 +1+3pad = 12 bytes
+struct B { int b; char a; char c; };   // 4 +1+1+2pad       = 8 bytes  (reordered)
+struct __attribute__((packed)) C { char a; int b; char c; }; // 6 bytes, but unaligned access (slow, or a fault on some ARM/MIPS)
+```
+- **Rule to reorder:** declare members from largest to smallest.
+- Packed structs are used for protocol headers and hardware registers, and can cause unaligned-access faults on MIPS.
+- `offsetof(type, member)` gives the member offset.
+
+```c
+#define offsetof(T, m)  ((size_t)&(((T *)0)->m))
+#define container_of(ptr, T, m)  ((T *)((char *)(ptr) - offsetof(T, m)))
+```
+`container_of` is used everywhere in the kernel, so be ready to explain it.
+
+### Union
+All members share the same memory, and the size is that of the largest member (plus padding).
+
+```c
+union U { int i; char c[4]; float f; };   // sizeof = 4
+
+// Endianness check
+int x = 1;
+if (*(char *)&x == 1) puts("little endian"); else puts("big endian");
+// or with a union: union { int i; char c; } u = {1}; u.c == 1 → little
+```
+Use cases:
+- Register views (whole 32-bit register vs individual bytes or bit-fields)
+- Type punning
+- Tagged unions: `struct { enum type t; union { int i; float f; } v; }`
+- Saving memory
+
+Only the last-written member is safe to read (technically), though type punning through a union is allowed in C.
+
+### Enum
+```c
+enum color { RED, GREEN = 5, BLUE };   // RED=0, GREEN=5, BLUE=6 (auto-increments)
+enum color c = RED;
+```
+- Enum constants are ints. `sizeof(enum)` is typically 4.
+- C doesn't enforce type safety, so you can assign any int.
+- Enum vs `#define`: enums are scoped by the compiler, visible in the debugger, and auto-numbered. `#define` is just text substitution.
+- Enums are good for state machines and error codes.
+- Bit-fields: `struct { unsigned a:3; unsigned b:5; }`. The layout is implementation-defined, so don't use them across platforms or endianness.
+
+### sizeof without `sizeof`
+```c
+#define my_sizeof(x)  ((char *)(&(x) + 1) - (char *)&(x))     // for a variable
+#define my_sizeof_type(t)  ((size_t)((t *)0 + 1))             // for a type (pointer arithmetic from address 0)
+```
+Reason: `&x + 1` moves the pointer by a full object, so casting both to `char *` and subtracting gives the size in bytes.
+
+### Other tricky C questions
+- **Swap without a temp:** `a ^= b; b ^= a; a ^= b;` (fails if `a` and `b` are the same variable). Or `a = a + b; b = a - b; a = a - b;`.
+- **Const pointers:**
+  - `const int *p`: the data is const.
+  - `int *const p`: the pointer is const.
+  - `const int *const p`: both are const.
+- **`volatile`:** the compiler must not optimize the accesses. Use it for HW registers, ISR-shared variables, and memory-mapped I/O. It does NOT give atomicity or memory barriers.
+- **`static`:**
+  - Inside a function it keeps its value between calls (stored in .data/.bss).
+  - At file scope it gives internal linkage.
+- **`sizeof` gotchas:**
+  - `sizeof(arr)` is the whole array, but an array passed to a function decays to a pointer, so you get 4 or 8.
+  - `sizeof('a')` is 4 in C (2... no, it's `int`, so 4).
+- **Memory layout:** text, data (initialized), bss (uninitialized/zero), heap (grows up), stack (grows down).
+- **Signed/unsigned trap:** `-1 < 1u` is false, because -1 is converted to unsigned.
+- **Function pointer:** `int (*fp)(int, int) = add;`
+- **Array of pointers vs pointer to array:** `int *a[5]` vs `int (*a)[5]`.
+- **`memcpy` vs `memmove`:** `memmove` handles overlapping regions.
+- **Dangling pointer, memory leak, double free, buffer overflow:** know one example of each.
+- **Endianness conversion:** `htonl`, `ntohs`, or by hand: `((x>>24)&0xff) | ((x>>8)&0xff00) | ((x<<8)&0xff0000) | (x<<24)`.
+
+### Bit manipulation (quick recap)
+```c
+x |=  (1u << n);     // set
+x &= ~(1u << n);     // clear
+x ^=  (1u << n);     // toggle
+(x >> n) & 1         // test
+x & (x-1)            // clears the lowest set bit → count set bits: while(x){x&=x-1;c++;}
+(x & (x-1)) == 0     // power of 2 (x != 0)
+x & -x               // isolate the lowest set bit
+```
+
+---
+
+## 2. Data structures and algorithms
+
+### Sorting complexity
+| Algo | Best | Avg | Worst | Space | Stable |
+|---|---|---|---|---|---|
+| Bubble | n | n² | n² | 1 | Yes |
+| Selection | n² | n² | n² | 1 | No |
+| Insertion | n | n² | n² | 1 | Yes |
+| Merge | n log n | n log n | n log n | n | Yes |
+| Quick | n log n | n log n | n² | log n | No |
+| Heap | n log n | n log n | n log n | 1 | No |
+
+Insertion sort is good for small or nearly-sorted data, and merge sort suits linked lists.
+
+```c
+void insertion_sort(int a[], int n) {
+    for (int i = 1; i < n; i++) {
+        int key = a[i], j = i - 1;
+        while (j >= 0 && a[j] > key) { a[j+1] = a[j]; j--; }
+        a[j+1] = key;
+    }
+}
+
+int partition(int a[], int lo, int hi) {          // Lomuto
+    int pivot = a[hi], i = lo - 1;
+    for (int j = lo; j < hi; j++)
+        if (a[j] < pivot) { i++; int t=a[i]; a[i]=a[j]; a[j]=t; }
+    int t=a[i+1]; a[i+1]=a[hi]; a[hi]=t;
+    return i + 1;
+}
+void quick_sort(int a[], int lo, int hi) {
+    if (lo < hi) { int p = partition(a, lo, hi); quick_sort(a, lo, p-1); quick_sort(a, p+1, hi); }
+}
+```
+
+### Searching
+```c
+int binary_search(int a[], int n, int key) {      // sorted array, O(log n)
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;             // avoids overflow
+        if (a[mid] == key) return mid;
+        else if (a[mid] < key) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
+}
+```
+Linear search is O(n).
+
+### Linked list must-knows
+```c
+struct node { int data; struct node *next; };
+
+struct node *reverse(struct node *head) {
+    struct node *prev = NULL, *cur = head, *next;
+    while (cur) { next = cur->next; cur->next = prev; prev = cur; cur = next; }
+    return prev;
+}
+
+// Middle node / cycle detection (Floyd's slow-fast pointers)
+struct node *slow = head, *fast = head;
+while (fast && fast->next) {
+    slow = slow->next; fast = fast->next->next;
+    if (slow == fast) { /* cycle */ }
+}
+// when the loop ends without a cycle, slow is at the middle
+```
+Also revise:
+- Delete a node given only a pointer to it: copy the next node's data into it, then unlink the next node.
+- Nth node from the end: two pointers, N apart.
+- Merge two sorted lists.
+- Remove a node using a pointer-to-pointer.
+
+### Other common questions
+- Reverse a string in place, check for a palindrome, `atoi`, and a custom `strlen`, `strcpy`, `strcmp`.
+- Stack vs queue, and a circular buffer (ring buffer). Ring buffers are very common in embedded/driver work, so know one.
+- Find the missing number (XOR or sum).
+- Find the duplicate.
+
+---
+
+## 3. System programming and IPC
+
+### IPC quick comparison
+| Mechanism | Key calls | Notes |
+|---|---|---|
+| Pipe | `pipe(fd)` | Unidirectional, related processes |
+| FIFO | `mkfifo`, `open` | Named pipe, unrelated processes |
+| POSIX message queue | `mq_open/send/receive` | Priorities, message boundaries kept |
+| POSIX shared memory | `shm_open`, `ftruncate`, `mmap` | Fastest; needs synchronization |
+| POSIX semaphore | `sem_open/init`, `sem_wait/post` | Named or unnamed |
+| Sockets | `socket/bind/listen/accept` | Also across machines; UNIX domain locally |
+| Signals | `kill`, `sigaction` | Async notification only |
+
+### Concepts to explain
+- **Process vs thread:** a process has its own address space. Threads share the heap and globals but have their own stack and registers.
+- **fork/exec/wait**
+  - `fork` returns 0 in the child.
+  - A zombie is a child that has exited but isn't reaped.
+  - An orphan is adopted by init.
+- **Mutex vs semaphore vs spinlock:**
+  - A mutex is owned and only the locker can unlock it.
+  - A semaphore is a counter with no ownership.
+  - A spinlock busy-waits, so it's for short critical sections and can be used in interrupt context.
+- **Deadlock:** four conditions: mutual exclusion, hold and wait, no preemption, circular wait. Avoid it with a consistent lock ordering.
+- **Priority inversion:** fixed with priority inheritance.
+- **Race condition, reentrancy, thread safety, and atomic operations.**
+
+### Even/odd alternating threads (your pattern, sanity check)
+Two threads share a counter. Each one locks the mutex, checks `if (count % 2 == mine)`, prints and increments, then unlocks. Mention that a condition variable (`pthread_cond_wait/signal`) avoids busy-polling. Interviewers often ask "why cond var?" and the answer is that the mutex-only version wastes CPU spinning.
+
+---
+
+## 4. Linux kernel concepts (checklist)
+
+- **User vs kernel space:** system calls trap into the kernel (`svc` on ARM, `syscall` on MIPS). Use `copy_to_user`/`copy_from_user` to cross the boundary.
+- **Memory:**
+  - `kmalloc`: physically contiguous, small, DMA-friendly.
+  - `vmalloc`: virtually contiguous only.
+  - `GFP_KERNEL` may sleep, so use it in process context.
+  - `GFP_ATOMIC` never sleeps, so use it in interrupt context.
+- **Process vs interrupt context:** you can sleep in process context but never in interrupt context (no mutex, no `kmalloc(GFP_KERNEL)`).
+- **Interrupt handling:**
+  - Top half: fast, runs in the ISR (`request_irq`).
+  - Bottom half: softirq, tasklet (atomic), workqueue (process context, can sleep), threaded IRQ.
+- **Synchronization:** spinlock (with `_irqsave` if shared with an ISR), mutex, semaphore, atomic ops, RCU (know that it exists).
+- **Modules:** `module_init`/`module_exit`, `insmod/rmmod/lsmod/modprobe`, `MODULE_LICENSE("GPL")`, `EXPORT_SYMBOL`, `module_param`, and `printk`/`dmesg`.
+- **Device model:**
+  - Bus / device / driver matching. The `probe()` function runs when a match is found.
+  - Platform devices are matched via device tree `compatible` strings.
+  - `of_match_table`, `platform_driver`, `devm_*` managed resources.
+- **Device tree:** describes hardware (registers, IRQs, clocks) so drivers don't hardcode it.
+- **Device types:** char, block, network.
+- **Hardware access:** `ioremap`, `readl/writel`, never dereference a raw physical address. Memory barriers: `mb()`, `wmb()`, `rmb()`.
+- **Waiting/notification:** wait queues (`wait_event_interruptible`, `wake_up`), `poll`, `ioctl`.
+- **Boot flow:** ROM/U-Boot → kernel decompress → `start_kernel` → init → rootfs. Tie this to your U-Boot signing work.
+- **OpenWrt-specific:** UCI, netifd, procd, ubus. Be ready to mention them since you work on them.
+
+---
+
+## 5. Char device driver skeleton
+
+```c
+#include <linux/module.h>
+#include <linux/fs.h>
+#include <linux/cdev.h>
+#include <linux/device.h>
+#include <linux/uaccess.h>
+
+#define DEV_NAME "mychar"
+#define BUF_SZ 1024
+
+static dev_t devno;
+static struct cdev my_cdev;
+static struct class *my_class;
+static char kbuf[BUF_SZ];
+static size_t kbuf_len;
+
+static int my_open(struct inode *i, struct file *f)    { pr_info("open\n");  return 0; }
+static int my_release(struct inode *i, struct file *f) { pr_info("close\n"); return 0; }
+
+static ssize_t my_read(struct file *f, char __user *ubuf, size_t len, loff_t *off)
+{
+    if (*off >= kbuf_len) return 0;                       // EOF
+    if (len > kbuf_len - *off) len = kbuf_len - *off;
+    if (copy_to_user(ubuf, kbuf + *off, len)) return -EFAULT;
+    *off += len;
+    return len;
+}
+
+static ssize_t my_write(struct file *f, const char __user *ubuf, size_t len, loff_t *off)
+{
+    if (len > BUF_SZ) len = BUF_SZ;
+    if (copy_from_user(kbuf, ubuf, len)) return -EFAULT;
+    kbuf_len = len;
+    return len;
+}
+
+static const struct file_operations fops = {
+    .owner   = THIS_MODULE,
+    .open    = my_open,
+    .release = my_release,
+    .read    = my_read,
+    .write   = my_write,
+};
+
+static int __init my_init(void)
+{
+    int ret = alloc_chrdev_region(&devno, 0, 1, DEV_NAME);   // dynamic major/minor
+    if (ret) return ret;
+
+    cdev_init(&my_cdev, &fops);
+    my_cdev.owner = THIS_MODULE;
+    ret = cdev_add(&my_cdev, devno, 1);
+    if (ret) goto err_region;
+
+    my_class = class_create(DEV_NAME);          // kernel >= 6.4; older: class_create(THIS_MODULE, DEV_NAME)
+    if (IS_ERR(my_class)) { ret = PTR_ERR(my_class); goto err_cdev; }
+
+    device_create(my_class, NULL, devno, NULL, DEV_NAME);    // creates /dev/mychar via udev/devtmpfs
+    return 0;
+
+err_cdev:   cdev_del(&my_cdev);
+err_region: unregister_chrdev_region(devno, 1);
+    return ret;
+}
+
+static void __exit my_exit(void)
+{
+    device_destroy(my_class, devno);
+    class_destroy(my_class);
+    cdev_del(&my_cdev);
+    unregister_chrdev_region(devno, 1);
+}
+
+module_init(my_init);
+module_exit(my_exit);
+MODULE_LICENSE("GPL");
+```
+**Flow to say aloud:** allocate the device number → init and add the cdev with fops → create the class and device node → the user opens `/dev/mychar` → syscalls dispatch through `file_operations`. Cleanup runs in reverse order. Mention `ioctl` (`.unlocked_ioctl`) and `poll` as extensions, and a mutex around `kbuf` for concurrent access.
+
+---
+
+## 6. I2C vs SPI
+
+### I2C
+- 2 wires: **SDA** (data) and **SCL** (clock). Both are **open-drain with pull-up resistors**.
+- Multi-master, multi-slave, half duplex, synchronous.
+- Addressing: 7-bit (or 10-bit) address, then an R/W bit.
+- Speeds: 100 kHz standard, 400 kHz fast, 1 MHz fast-plus, 3.4 MHz high-speed.
+- **Frame:** START (SDA falls while SCL is high) → address + R/W → slave ACK (pulls SDA low) → data bytes, each ACKed → STOP (SDA rises while SCL is high).
+- **Repeated START** switches from write to read without releasing the bus. This is how a register read works: write the register address, repeated start, read data.
+- **Clock stretching:** the slave holds SCL low to slow the master.
+- **Arbitration:** if two masters collide, the one sending a 1 while the line reads 0 loses.
+- **Linux:** `i2c_driver`, `i2c_client`, `i2c_smbus_read_byte_data()`, `i2c_transfer()` with `struct i2c_msg`. Tools: `i2cdetect`, `i2cget`, `i2cset`. The slave address goes in the device tree under the I2C controller node.
+
+### SPI
+- 4 wires: **MOSI, MISO, SCLK, CS/SS**. Push-pull, full duplex, synchronous.
+- Single master, with one CS line per slave. There is no addressing and no ACK.
+- Much faster than I2C (tens of MHz).
+- **Modes** are set by CPOL (clock idle level) and CPHA (sample on the first or second edge):
+  - Mode 0 (0,0)
+  - Mode 1 (0,1)
+  - Mode 2 (1,0)
+  - Mode 3 (1,1)
+- Master and slave must use the same mode.
+- Variants: daisy-chain, Dual/Quad SPI for NOR/NAND flash (relevant to your SPI-NAND work).
+- **Linux:** `spi_driver`, `spi_message` + `spi_transfer` + `spi_sync()`, `spidev` for userspace, and the `spi-max-frequency` device tree property.
+
+| | I2C | SPI |
+|---|---|---|
+| Wires | 2 | 4+ (CS per slave) |
+| Speed | Slower | Faster |
+| Duplex | Half | Full |
+| Addressing | Software address | Chip select |
+| Acknowledge | Yes | No |
+| Multi-master | Yes | Usually no |
+| Best for | Sensors, EEPROM, RTC | Flash, displays, ADC |
+
+---
+
+## 7. USB
+
+### Descriptor hierarchy
+**Device descriptor** → **Configuration descriptor(s)** → **Interface descriptor(s)** → **Endpoint descriptor(s)**
+
+- **Device descriptor:** VID/PID, USB version, device class, number of configurations.
+- **Configuration descriptor:** power info (`bMaxPower` in 2 mA units, and the `bmAttributes` flag for self-powered or bus-powered/remote wakeup), and the number of interfaces. Only one configuration is active at a time.
+- **Interface descriptor:** class/subclass/protocol (HID, mass storage, CDC), alternate settings, and the number of endpoints. One function of the device = one interface, so a composite device has multiple interfaces.
+- **Endpoint descriptor:** address and direction (IN = device→host, OUT = host→device), transfer type, `wMaxPacketSize`, and `bInterval`.
+- **Endpoint 0** is the control endpoint, always present and bidirectional.
+
+### Transfer types
+Control (enumeration and config), Bulk (large, reliable, no timing guarantee: storage/printers), Interrupt (small, periodic, guaranteed latency: keyboard/mouse), Isochronous (real-time, no retries: audio/video).
+
+### One correction to your understanding
+The **URB is a host-side software structure**, not something the device sends. **The host is always the master.** The device never speaks unless polled:
+
+1. The host's device driver allocates a URB (`usb_alloc_urb`), fills it (`usb_fill_bulk_urb`, `usb_fill_int_urb`, `usb_fill_control_urb`) with the endpoint, buffer, length, and a completion callback.
+2. It submits it with `usb_submit_urb()` to the USB core, which hands it to the host controller driver.
+3. The host controller schedules the transactions on the bus (token packet → data packet → handshake ACK/NAK/STALL).
+4. When the transfer finishes, the **completion handler** runs (in interrupt context, so it can't sleep), and the driver checks `urb->status`.
+5. Free with `usb_free_urb`.
+
+On the **device (gadget) side** the analogous structure is `usb_request`, queued on an endpoint with `usb_ep_queue()`.
+
+**Enumeration:** attach → reset → host reads the device descriptor → assigns an address (SET_ADDRESS) → reads the config descriptors → SET_CONFIGURATION → the driver binds by class or VID/PID.
+
+---
+
+## 8. DMA: `dma_map_single` vs `dma_alloc_coherent`
+
+**DMA** lets a device move data to or from memory without the CPU copying it. The CPU sets up the transfer, and the device interrupts when done. The device sees **bus/DMA addresses**, not CPU virtual addresses.
+
+### Coherent (consistent) DMA
+```c
+void *cpu_addr = dma_alloc_coherent(dev, size, &dma_handle, GFP_KERNEL);
+...
+dma_free_coherent(dev, size, cpu_addr, dma_handle);
+```
+- The kernel allocates the buffer *for* DMA, and it is **cache-coherent** (typically uncached or hardware-coherent).
+- The CPU and device always see the same data with no manual cache handling.
+- It's **long-lived**, so use it for descriptor rings and control structures that both sides access frequently.
+- It's slower for CPU access (uncached) and a limited resource.
+
+### Streaming DMA (`dma_map_single`)
+```c
+dma_addr_t dma = dma_map_single(dev, buf, len, DMA_TO_DEVICE);   // or DMA_FROM_DEVICE / DMA_BIDIRECTIONAL
+if (dma_mapping_error(dev, dma)) return -ENOMEM;
+/* start the transfer */
+dma_unmap_single(dev, dma, len, DMA_TO_DEVICE);
+```
+- You **map an existing buffer** (for example an skb or a `kmalloc` buffer) for **one transfer**.
+- The kernel does the cache flush/invalidate so the data is coherent for that direction.
+- Ownership passes to the device while mapped, so the CPU must not touch the buffer until unmapped, or until `dma_sync_single_for_cpu()` / `dma_sync_single_for_device()`.
+- The buffer must be physically contiguous (kmalloc, not vmalloc). Use `dma_map_sg` for scatter-gather lists.
+- Direction matters for cache behaviour: `TO_DEVICE` means write back (flush), `FROM_DEVICE` means invalidate.
+
+**One-liner answer:** "Coherent is a long-lived buffer the kernel allocates, visible to both CPU and device without cache maintenance (good for descriptors). Streaming maps an existing buffer for a single transfer and needs explicit ownership transfer and cache sync (good for data buffers)."
+
+**Also mention:** `dma_set_mask`, cache non-coherence on MIPS/ARM, and IOMMU. If asked for experience, tie it to your EIP93 crypto driver work: descriptor rings map naturally to coherent memory and packet buffers to streaming mappings.
+
+---
+
+## 9. ARM vs MIPS basics
+
+| | ARM (ARMv7 / Cortex-A) | MIPS (e.g. MT7621, mipsel) |
+|---|---|---|
+| Type | RISC, load/store | RISC, load/store |
+| Registers | R0–R12 general, R13 = SP, R14 = LR, R15 = PC | 32 GPRs: `$zero`, `$at`, `$v0-1`, `$a0-3`, `$t0-9`, `$s0-7`, `$gp`, `$sp`, `$fp`, `$ra` |
+| Status | CPSR/SPSR flags (N,Z,C,V) | **No flags register**: compare-and-branch (`beq`, `bne`), `slt` sets a register |
+| Instruction set | ARM (32-bit), Thumb/Thumb-2 (16/32-bit) | Fixed 32-bit; formats R, I, J (also microMIPS/MIPS16) |
+| Special features | Conditional execution on most instructions, barrel shifter | **Branch delay slot** (the instruction after a branch always executes) |
+| Modes | User, FIQ, IRQ, Supervisor, Abort, Undefined, System | Kernel/Supervisor/User, exceptions handled through **CP0** |
+| Exceptions | Vector table (reset, undefined, SVC, prefetch/data abort, IRQ, FIQ) | Single general exception vector, cause in CP0 Cause register |
+| Syscall | `svc` | `syscall` |
+| MMU | Page tables, TLB hardware-refilled | TLB, **software-refilled** |
+| Memory map | Set by the SoC | Fixed segments: **KSEG0** (cached, unmapped), **KSEG1** (uncached, unmapped), KUSEG/KSEG2 (mapped) |
+| 64-bit | AArch64 (x0–x30) | MIPS64 |
+| Endianness | Both (Linux mostly LE) | Both (`mipsel` is LE, which OpenWrt MT7621 uses) |
+
+Bring up these points:
+- Calling convention: ARM passes args in R0–R3, and MIPS o32 in `$a0–$a3`.
+- Pipeline: the classic 5 stages (IF, ID, EX, MEM, WB), and hazards (data, control, structural), forwarding, and stalls. The delay slot is MIPS's answer to the control hazard.
+- Cache: I-cache/D-cache, write-through vs write-back, and why DMA needs cache maintenance.
+- Boot: ARM resets to vector 0x0 (or high vectors). MIPS resets to `0xBFC00000` (uncached KSEG1), which is where the bootloader lives.
+- Your MT7621 is a MIPS 1004Kc, dual-core with multi-threading, which you can say you work with directly.
+
+---
+
+## Last-minute interview tips
+- **Practice explaining out loud.** For each topic above, be able to give a 30-second explanation and one example.
+- **If you don't know something,** say what you do know and reason to the answer. That's better than going silent.
+- **Anchor answers in your real projects:** U-Boot signature verification, EIP93 driver, hostapd/802.1x, SAMA5D2 bring-up, OpenWrt migration. Interviewers love concrete experience.
+- Have one or two stories ready about a hard bug you debugged, and how (dmesg, logs, GDB, logic analyzer, printk).
+
+I can also drill you with quick practice questions on any of these (C output-guessing, driver questions, protocols) if you'd like. Just tell me which topic feels weakest.
+
+Good luck at 5 PM. You've covered more than you think.
+
+
+
+
+
+# Strings: library implementations, programs, and tricky questions
+
+Interviewers usually watch for four things in these: NULL checks, `const` correctness, the correct return value, and edge cases (empty string, overlapping memory).
+
+---
+
+## 1. String library implementations
+
+```c
+#include <stddef.h>
+#include <ctype.h>
+
+size_t my_strlen(const char *s) {
+    const char *p = s;
+    while (*p) p++;
+    return p - s;
+}
+
+char *my_strcpy(char *d, const char *s) {
+    char *r = d;
+    while ((*d++ = *s++));          // copies the '\0' too, then the condition is false
+    return r;
+}
+
+char *my_strncpy(char *d, const char *s, size_t n) {
+    size_t i;
+    for (i = 0; i < n && s[i]; i++) d[i] = s[i];
+    for (; i < n; i++) d[i] = '\0';  // pads with zeros
+    return d;                        // NOT null-terminated if strlen(s) >= n
+}
+
+char *my_strcat(char *d, const char *s) {
+    char *r = d;
+    while (*d) d++;
+    while ((*d++ = *s++));
+    return r;
+}
+
+int my_strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *(const unsigned char *)a - *(const unsigned char *)b;   // compare as unsigned char
+}
+
+int my_strncmp(const char *a, const char *b, size_t n) {
+    while (n && *a && *a == *b) { a++; b++; n--; }
+    return n ? *(const unsigned char *)a - *(const unsigned char *)b : 0;
+}
+
+char *my_strchr(const char *s, int c) {
+    do { if (*s == (char)c) return (char *)s; } while (*s++);   // also finds '\0' when c == 0
+    return NULL;
+}
+
+char *my_strrchr(const char *s, int c) {
+    const char *last = NULL;
+    do { if (*s == (char)c) last = s; } while (*s++);
+    return (char *)last;
+}
+
+char *my_strstr(const char *h, const char *n) {
+    if (!*n) return (char *)h;
+    for (; *h; h++) {
+        const char *a = h, *b = n;
+        while (*a && *b && *a == *b) { a++; b++; }
+        if (!*b) return (char *)h;
+    }
+    return NULL;
+}
+
+char *my_strdup(const char *s) {
+    size_t n = my_strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+```
+
+### memcpy, memmove, memset, memcmp
+
+```c
+void *my_memcpy(void *d, const void *s, size_t n) {       // undefined if regions overlap
+    unsigned char *dp = d; const unsigned char *sp = s;
+    while (n--) *dp++ = *sp++;
+    return d;
+}
+
+void *my_memmove(void *d, const void *s, size_t n) {      // safe for overlap
+    unsigned char *dp = d; const unsigned char *sp = s;
+    if (dp < sp) { while (n--) *dp++ = *sp++; }           // copy forward
+    else { dp += n; sp += n; while (n--) *--dp = *--sp; } // copy backward
+    return d;
+}
+
+void *my_memset(void *p, int c, size_t n) {
+    unsigned char *q = p;
+    while (n--) *q++ = (unsigned char)c;
+    return p;
+}
+
+int my_memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *x = a, *y = b;
+    for (; n; n--, x++, y++) if (*x != *y) return *x - *y;
+    return 0;
+}
+```
+**Follow-up:** why does memmove copy backward when `dst > src`? Because a forward copy would overwrite source bytes before they're read.
+**Optimized memcpy:** copy word-at-a-time when both pointers are aligned, and bytes for the head and tail.
+
+### atoi, itoa, strtok
+
+```c
+int my_atoi(const char *s) {
+    long r = 0; int sign = 1;
+    while (isspace((unsigned char)*s)) s++;
+    if (*s == '-' || *s == '+') { if (*s == '-') sign = -1; s++; }
+    while (isdigit((unsigned char)*s)) r = r * 10 + (*s++ - '0');
+    return (int)(sign * r);           // mention overflow: clamp to INT_MAX/INT_MIN, or use strtol
+}
+
+static void rev(char *a, char *b) { while (a < b) { char t = *a; *a++ = *b; *b-- = t; } }
+
+char *my_itoa(int n, char *buf) {
+    char *p = buf;
+    unsigned u = n < 0 ? -(unsigned)n : (unsigned)n;   // handles INT_MIN safely
+    if (n < 0) *p++ = '-';
+    char *start = p;
+    do { *p++ = '0' + u % 10; u /= 10; } while (u);    // do-while so 0 → "0"
+    *p = '\0';
+    rev(start, p - 1);
+    return buf;
+}
+
+char *my_strtok(char *s, const char *delim) {
+    static char *save;
+    if (s) save = s;
+    if (!save) return NULL;
+    save += strspn(save, delim);                       // skip leading delimiters
+    if (!*save) { save = NULL; return NULL; }
+    char *tok = save;
+    save += strcspn(save, delim);                      // find the end of the token
+    if (*save) *save++ = '\0'; else save = NULL;
+    return tok;
+}
+```
+**strtok gotchas:** it modifies the input string, it isn't thread-safe (static state), and it can't be used on string literals. Use `strtok_r`.
+
+---
+
+## 2. String programs
+
+### Reverse (in place, recursive)
+```c
+void reverse(char *s) {
+    if (!*s) return;
+    rev(s, s + strlen(s) - 1);
+}
+
+void rev_recursive(char *s, int i, int j) {
+    if (i >= j) return;
+    char t = s[i]; s[i] = s[j]; s[j] = t;
+    rev_recursive(s, i + 1, j - 1);
+}
+```
+
+### Palindrome
+```c
+int is_palindrome(const char *s) {
+    const char *i = s, *j = s + strlen(s) - 1;
+    while (i < j) if (*i++ != *j--) return 0;
+    return 1;
+}
+```
+
+### Reverse words in a sentence, in place
+"I love C" → "C love I". Reverse the whole string, then reverse each word.
+```c
+void reverse_words(char *s) {
+    if (!*s) return;
+    rev(s, s + strlen(s) - 1);
+    char *w = s;
+    for (char *p = s; ; p++) {
+        if (*p == ' ' || *p == '\0') {
+            rev(w, p - 1);
+            w = p + 1;
+            if (!*p) break;
+        }
+    }
+}
+```
+
+### Anagram check
+```c
+int is_anagram(const char *a, const char *b) {
+    int cnt[256] = {0};
+    while (*a) cnt[(unsigned char)*a++]++;
+    while (*b) cnt[(unsigned char)*b++]--;
+    for (int i = 0; i < 256; i++) if (cnt[i]) return 0;
+    return 1;
+}
+```
+
+### First non-repeating character
+```c
+int first_unique(const char *s) {
+    int cnt[256] = {0};
+    for (const char *p = s; *p; p++) cnt[(unsigned char)*p]++;
+    for (int i = 0; s[i]; i++) if (cnt[(unsigned char)s[i]] == 1) return i;
+    return -1;
+}
+```
+
+### Remove duplicate characters (in place)
+```c
+void remove_dups(char *s) {
+    unsigned char seen[256] = {0};
+    char *w = s;
+    for (; *s; s++)
+        if (!seen[(unsigned char)*s]) { seen[(unsigned char)*s] = 1; *w++ = *s; }
+    *w = '\0';
+}
+```
+
+### Remove spaces, or any given character (in place, two-pointer)
+```c
+void remove_char(char *s, char c) {
+    char *w = s;
+    for (; *s; s++) if (*s != c) *w++ = *s;
+    *w = '\0';
+}
+```
+
+### Is s2 a rotation of s1?
+```c
+// "abcd", "cdab": s1+s1 = "abcdabcd" contains "cdab"
+int is_rotation(const char *a, const char *b) {
+    if (strlen(a) != strlen(b)) return 0;
+    char *t = malloc(2 * strlen(a) + 1);
+    strcpy(t, a); strcat(t, a);
+    int r = strstr(t, b) != NULL;
+    free(t);
+    return r;
+}
+```
+
+### Run-length compression: "aaabbc" → "a3b2c1"
+```c
+void compress(const char *s, char *out) {
+    while (*s) {
+        char c = *s; int n = 0;
+        while (*s == c) { n++; s++; }
+        out += sprintf(out, "%c%d", c, n);
+    }
+}
+```
+
+### All permutations
+```c
+void swap(char *a, char *b) { char t = *a; *a = *b; *b = t; }
+void permute(char *s, int l, int r) {
+    if (l == r) { puts(s); return; }
+    for (int i = l; i <= r; i++) {
+        swap(&s[l], &s[i]);
+        permute(s, l + 1, r);
+        swap(&s[l], &s[i]);          // backtrack
+    }
+}
+// permute(str, 0, strlen(str)-1);
+```
+
+### Other quick ones
+```c
+// Toggle case: c ^ 0x20 flips case for letters
+// Count vowels/words: single pass with a state flag (in_word)
+// Binary string of a number
+void print_bin(unsigned n) { for (int i = 31; i >= 0; i--) putchar((n >> i) & 1 ? '1' : '0'); }
+// Print a string without a loop
+void print_rec(const char *s) { if (*s) { putchar(*s); print_rec(s + 1); } }
+// strlen without a loop or a counter (recursion)
+size_t len_rec(const char *s) { return *s ? 1 + len_rec(s + 1) : 0; }
+```
+
+---
+
+## 3. Tricky output and concept questions
+
+**Q1. What happens?**
+```c
+char *s = "hello"; s[0] = 'H';
+```
+Segfault. A string literal lives in read-only memory (`.rodata`). `char s[] = "hello"; s[0]='H';` is fine because it's a modifiable copy on the stack.
+
+**Q2. Output?**
+```c
+char a[] = "hello"; char *p = "hello";
+printf("%zu %zu %zu %zu", sizeof(a), strlen(a), sizeof(p), strlen(p));
+```
+`6 5 8 5` (the pointer is 8 bytes on 64-bit, 4 on 32-bit).
+
+**Q3.**
+```c
+char s[] = "abc\0def";
+printf("%zu %zu", strlen(s), sizeof(s));
+```
+`3 8`. strlen stops at the first `'\0'`, and sizeof counts the whole array (7 chars + the final `'\0'`).
+
+**Q4.**
+```c
+printf("%d", printf("Hi"));
+```
+Prints `Hi2`. The inner printf returns the number of characters printed.
+
+**Q5.**
+```c
+if (strlen("hi") - strlen("hello") > 0) puts("yes"); else puts("no");
+```
+`yes`. `strlen` returns unsigned `size_t`, so 2 − 5 wraps to a huge number. Cast to `int` before subtracting.
+
+**Q6.**
+```c
+if ("abc" == "abc")
+```
+Compares **addresses**, not contents. It's implementation-defined (often true, because the compiler merges identical literals). Use `strcmp`. The same trap applies to `char a[]="x", b[]="x"; a==b`, which is always false.
+
+**Q7.**
+```c
+#define SQUARE(x) x*x
+printf("%d", SQUARE(2+3));
+```
+`11`, because it expands to `2+3*2+3`. Fix: `#define SQUARE(x) ((x)*(x))`. Even then `SQUARE(i++)` has side-effect problems.
+
+**Q8.**
+```c
+int a[5]; printf("%p %p", a + 1, &a + 1);
+```
+`a+1` moves 4 bytes (next element), and `&a+1` moves 20 bytes (the whole array). `&a` is a pointer to `int[5]`.
+
+**Q9.**
+```c
+printf("%c %c", "abc"[1], 1["abc"]);
+```
+`b b`. `a[i]` is defined as `*(a+i)`, which is commutative.
+
+**Q10.**
+```c
+printf("%s", "abcdef" + 2);
+```
+`cdef`.
+
+**Q11.**
+```c
+printf("%d", 5 > 3 > 1);
+```
+`0`, because it's `(5>3)>1`, i.e. `1>1`.
+
+**Q12.**
+```c
+unsigned int u = 1; int i = -1;
+if (i < u) puts("less"); else puts("not less");
+```
+`not less`. `i` is converted to unsigned, giving a huge value. The same reason `sizeof(int) > -1` is 0.
+
+**Q13.**
+```c
+char c = 200; printf("%d", c);
+```
+Usually `-56` (plain `char` is signed on x86/ARM-Linux/MIPS, but unsigned on some ARM ABIs). Use `unsigned char` for raw bytes.
+
+**Q14.**
+```c
+printf("%zu", sizeof('a'));
+```
+`4` in C, because a character constant has type `int`. It's `1` in C++.
+
+**Q15.**
+```c
+int x = 5; printf("%d %d", x++, x++);
+int y = 5; y = y++ + ++y;
+```
+Undefined or unspecified behaviour. There's no sequence point, so no defined answer. Say this confidently.
+
+**Q16.**
+```c
+float f = 0.1; if (f == 0.1) puts("eq"); else puts("ne");
+```
+`ne`. `f` is a 32-bit float, and `0.1` is a double literal with a different rounded value. Never compare floats with `==`; use an epsilon.
+
+**Q17. Bug?**
+```c
+char *get() { char buf[20] = "hi"; return buf; }
+```
+Returns a pointer to a stack variable (dangling pointer). Fix with `static`, `malloc`, or a caller-provided buffer.
+
+**Q18. Bug?**
+```c
+char *p = malloc(strlen(s));  strcpy(p, s);
+```
+Off by one: it needs `strlen(s) + 1` for the `'\0'`.
+
+**Q19. Bug?**
+```c
+p = realloc(p, newsize);
+```
+If realloc fails it returns NULL and the original block leaks. Use `tmp = realloc(p, n); if (!tmp) {...handle...} else p = tmp;`.
+
+**Q20. Why is `gets` removed?** It has no bounds checking. Use `fgets`. Similar traps: `strcpy`, `strcat`, and `sprintf` (prefer `snprintf`).
+
+**Q21. What does this do?**
+```c
+while (*d++ = *s++);
+```
+It's strcpy.
+
+**Q22. Why does `strncpy` not always null-terminate?** If the source length is ≥ n, no `'\0'` is copied. Set `d[n-1] = '\0'` manually, or use `snprintf`/`strlcpy`.
+
+**Q23. Will this compile?**
+```c
+char s[] = "abc"; s++;
+```
+No. An array name is not a modifiable lvalue. `char *p = s; p++;` is fine.
+
+**Q24. Array in a function:**
+```c
+void f(int a[10]) { printf("%zu", sizeof(a)); }
+```
+Prints 8 (or 4). It's really `int *a`. Pass the length separately.
+
+**Q25. Print "Hello" without a semicolon:**
+```c
+if (printf("Hello")) {}
+```
+
+**Q26. Stringize and token paste:**
+```c
+#define STR(x)  #x          // STR(abc)   → "abc"
+#define CAT(a,b) a##b       // CAT(var,1) → var1
+```
+
+**Q27. Swap macro:**
+```c
+#define SWAP(a,b) do { typeof(a) _t = (a); (a) = (b); (b) = _t; } while (0)
+```
+Use `do { } while(0)` so the macro behaves as a single statement, for example inside an unbraced if/else.
+
+**Q28. Stack growth direction:**
+```c
+void f(int *first) { int second; printf(second < *first ? "down" : "up"); }
+void g() { int first; f(&first); }
+```
+Typically "down" on ARM, MIPS, and x86.
+
+**Q29. `const` variants:**
+```c
+const char *p;        // pointer to const char: p++ OK, *p = 'a' error
+char *const p = buf;  // const pointer: p++ error, *p = 'a' OK
+```
+
+**Q30. `strcmp` return value:** it returns negative, zero, or positive. Never compare it to `-1` or `1`.
+
+**Q31. `free` behaviour:** `free(NULL)` is safe. A double free is undefined behaviour, so set the pointer to NULL after free. `malloc(0)` is implementation-defined (may return NULL or a unique pointer).
+
+**Q32. `void *` arithmetic:** not standard C, but GCC allows it and treats the size as 1. Cast to `char *` for portability.
+
+---
+
+## 4. Likely follow-up questions
+
+- **Time and space complexity:** strlen O(n), strstr naive O(n·m), and KMP is O(n+m).
+- **memcpy vs memmove vs strcpy:** memcpy is for raw bytes (no overlap), memmove handles overlap, and strcpy stops at `'\0'`.
+- **Why `unsigned char` cast in strcmp/memcmp?** So bytes ≥ 0x80 compare correctly.
+- **Why `const` in signatures?** It documents that the function doesn't modify the input and lets you pass literals.
+- **In the kernel:** `strlcpy`/`strscpy` (safer than strncpy), `memcpy_toio`/`memcpy_fromio` for I/O memory, and `copy_from_user` for user strings such as `strncpy_from_user`. No libc is available in kernel code.
+
+---
+
+## Answering under pressure
+1. State assumptions: "assuming a valid null-terminated string."
+2. Handle NULL and the empty string.
+3. Say the complexity when you finish.
+4. If a question looks like UB (`i++ + ++i`), name it as undefined behaviour instead of guessing an output.
+
+I can quiz you on ten output-prediction questions next, or go through KMP/bit-manipulation tricks. Which would help more before 5?
+
+
+
+
+That doesn't come up anywhere in what we've covered — did you mean something else, like "ownership" (of a mutex, a resource, a data structure)? That term does show up a lot in driver and IPC contexts (e.g. "a mutex is owned, only the locker can unlock it" or "ownership passes to the device while a DMA buffer is mapped").
+
+If you meant something else entirely, let me know what you're looking at.
+
+
+
+
+
+
+
+
+Both run in **process context** and can sleep, but they differ in several important ways:
+
+| | **Threaded IRQ** | **Workqueue** |
+|---|---|---|
+| **Thread** | One dedicated kernel thread per IRQ (`irq/N-name`) | Shared pool of worker threads (`kworker`) |
+| **Scheduling class** | **SCHED_FIFO** (real-time) | **SCHED_NORMAL** (ordinary) |
+| **Purpose** | Specifically the bottom half of a hardware interrupt | General-purpose deferred work |
+| **Registration** | `request_threaded_irq()` — kernel auto-creates/destroys the thread with the IRQ | `queue_work()` on a `workqueue_struct` — you manage work items explicitly |
+| **Blocking behavior** | One IRQ's handler **cannot** block another IRQ's handler (each has its own thread) | One busy worker can delay other queued work items on the same queue |
+| **Affinity control** | Hard-IRQ affinity and thread affinity can be set **independently** (top half on CPU 0, bottom half on CPU 1) | Worker threads follow the generic workqueue affinity rules |
+
+**When to pick which:**
+
+- **Threaded IRQ** – when the deferred work is the *bottom half of an interrupt* and you want the kernel to manage the thread for you, get real-time priority automatically, and avoid the locking/synchronization complexity of manually pairing a hardirq handler with a tasklet or workqueue.
+- **Workqueue** – for general deferred work that isn't tied to a specific IRQ line, or when you need to batch/queue multiple independent tasks.
+
+In short: a threaded IRQ is a **purpose-built, higher-priority, per-IRQ thread** that the kernel wires up for you; a workqueue is a **generic, lower-priority, shared worker pool** you use for any deferred work.
+
+
+
+
+**U-Boot + full boot flow (power-on → userspace)**
+
+### 1. Power-on / SoC BootROM
+- Hardware reset vector jumps to on-chip BootROM (immutable code in the SoC).
+- BootROM does minimal bring-up:
+  - Configures clocks, power domains, and the chosen boot media (eMMC, SD, SPI-NOR, USB, UART, etc. according to boot pins / fuses / OTP).
+  - Loads the first-stage bootloader (usually U-Boot SPL / TPL) from the selected media into SRAM (or tightly-coupled memory).
+  - Jumps to the SPL entry point.
+
+### 2. U-Boot SPL (Secondary Program Loader)
+- Runs from SRAM (no DRAM yet).
+- Responsibilities:
+  - Further clock / PLL / power-domain setup.
+  - Pinmux / GPIO configuration needed for DRAM.
+  - DRAM controller initialization + training (DDR PHY, timing parameters, etc.).
+  - Optionally loads firmware for other cores / security (ATF, OP-TEE, etc.).
+  - Loads U-Boot proper (and sometimes the DTB / FIT image) from the boot media into DRAM.
+  - Jumps to U-Boot proper entry point in DRAM.
+
+### 3. U-Boot proper
+- Full-featured bootloader running from DRAM.
+- Typical sequence:
+  - Relocates itself if needed.
+  - Initializes remaining peripherals (UART console, I2C, SPI, network, storage controllers, etc.).
+  - Loads the device tree blob (DTB) – either from FIT image, separate file, or appended.
+  - Loads the Linux kernel image (zImage / Image / uImage / FIT).
+  - Optionally loads initramfs / ramdisk.
+  - Sets up boot arguments (`bootargs` → `cmdline`).
+  - Performs any board-specific late init (display, regulators, etc.).
+  - Calls `bootm` / `booti` / `bootz` which:
+    - Verifies images (if signed).
+    - Prepares the register state / ATAGs or DTB pointer that the kernel expects.
+    - Jumps to the kernel entry point (with DTB address in a register, usually `r2`/`x0` on ARM).
+
+### 4. Kernel bootstrap (very early)
+- Kernel entry point is in architecture-specific assembly (`head.S` / `head.S` + `head64.S` on ARM64, `head_64.S` on x86_64, etc.).
+- Sequence (simplified, architecture-dependent):
+  1. CPU is still in physical / identity-mapped mode (MMU off or identity-mapped).
+  2. Early assembly sets up a temporary page tables / identity mapping.
+  3. Enables MMU → CPU switches to virtual address mode.
+  4. Clears BSS, sets up initial stack, calls into C code (`start_kernel()`).
+  5. `start_kernel()` does the rest of early init:
+     - Architecture setup, memory management (memblock → buddy allocator).
+     - Sets up interrupt controllers, timers, early console.
+     - Unpacks / mounts initramfs (if present) as the initial rootfs.
+     - Calls `rest_init()` → spawns the first userspace process (`init` / `systemd` / whatever is in `/sbin/init` or specified by `init=`).
+  6. From this point the kernel is fully running; device drivers (including platform drivers) start probing via the driver model.
+
+**Common interview gotchas**
+- BootROM → SPL → U-Boot proper → kernel is the usual cascade; some SoCs have an even earlier TPL.
+- DTB is usually passed by U-Boot; the kernel does **not** load it itself in modern flows.
+- initramfs is optional but extremely common for early userspace (modules, rootfs switch, etc.).
+- After `start_kernel()`, the real work is done by the driver model (`device_init`, `driver_init`, deferred probes, etc.).
+
+---
+
+**Character driver flow (classic + modern)**
+
+There are two common ways people write character drivers today. Understanding the difference removes the confusion you mentioned.
+
+### Classic / pure character driver (no platform device)
+
+This is the “old-school” way you described:
+
+```c
+static int __init my_char_init(void)
+{
+    // 1. Allocate major/minor
+    alloc_chrdev_region(&dev, 0, 1, "my_char");   // or register_chrdev_region()
+
+    // 2. Initialize cdev and associate file_operations
+    cdev_init(&my_cdev, &my_fops);
+    my_cdev.owner = THIS_MODULE;
+    cdev_add(&my_cdev, dev, 1);
+
+    // 3. Create class + device node (/dev/my_char)
+    my_class = class_create(THIS_MODULE, "my_class");
+    device_create(my_class, NULL, dev, NULL, "my_char");
+
+    return 0;
+}
+
+static void __exit my_char_exit(void)
+{
+    device_destroy(my_class, dev);
+    class_destroy(my_class);
+    cdev_del(&my_cdev);
+    unregister_chrdev_region(dev, 1);
+}
+```
+
+`file_operations` typically contain:
+- `.open`, `.release`
+- `.read` / `.write` → use `copy_to_user` / `copy_from_user` (or `simple_*` helpers)
+- `.unlocked_ioctl` (modern) or `.compat_ioctl`
+- optionally `.mmap`, `.poll`, etc.
+
+This works, but the device is **not** tied to any hardware description in the Device Tree / ACPI. It appears as soon as the module is loaded.
+
+### Modern / platform-device + character driver (recommended)
+
+Most real drivers today are **platform drivers** (or PCI, I2C, SPI, etc.) that also expose a character device interface.
+
+```c
+static int my_probe(struct platform_device *pdev)
+{
+    struct my_device *priv;
+    // allocate private data, map registers (devm_ioremap_resource),
+    // request IRQ, clocks, regulators, etc.
+
+    // now create the character device part
+    alloc_chrdev_region(...);
+    cdev_init(...);
+    cdev_add(...);
+    class_create(...);          // or use an existing class
+    device_create(...);         // or device_create_with_groups()
+
+    platform_set_drvdata(pdev, priv);
+    return 0;
+}
+
+static int my_remove(struct platform_device *pdev)
+{
+    // reverse of probe: device_destroy, cdev_del, unregister_chrdev_region, etc.
+    return 0;
+}
+
+static const struct of_device_id my_of_match[] = {
+    { .compatible = "vendor,my-device" },
+    { }
+};
+MODULE_DEVICE_TABLE(of, my_of_match);
+
+static struct platform_driver my_driver = {
+    .probe  = my_probe,
+    .remove = my_remove,
+    .driver = {
+        .name = "my-char-driver",
+        .of_match_table = my_of_match,
+    },
+};
+module_platform_driver(my_driver);
+```
+
+**Key differences that clear the confusion**
+
+| Aspect                  | Pure char driver (`module_init`)          | Platform driver + char interface          |
+|-------------------------|-------------------------------------------|-------------------------------------------|
+| When does it appear?    | As soon as module is loaded               | Only when a matching DT/ACPI node exists and probe succeeds |
+| Hardware resources      | You hard-code or get them some other way  | Automatically obtained via `platform_get_resource`, `devm_*` helpers |
+| Device Tree binding     | None                                      | Required (compatible string)              |
+| Multiple instances      | Manual                                    | Natural – one probe per DT node           |
+| Power management, runtime PM, suspend | Manual                          | Free (or easy) via `dev_pm_ops`           |
+| Interview preference    | Still asked for basics                    | What real drivers look like today         |
+
+**Rule of thumb for interviews**
+- If the question is “write a simple character driver”, they usually expect the classic `module_init` + `cdev` + `class` + `device_create` version.
+- If they mention Device Tree, platform device, or “how does the driver bind to hardware”, they want the `platform_driver` + probe version (and the char interface is created *inside* probe).
+
+You can (and often do) combine both: the platform driver’s `probe` creates the cdev, class, and `/dev` node.
+
+---
+
+**Quick memory anchors for interviews**
+
+**Boot**
+> BootROM → SPL (SRAM, init DRAM) → U-Boot proper (DRAM) → load kernel + DTB + initramfs → jump to kernel entry → `head.S` (MMU on) → `start_kernel()` → initramfs → `/sbin/init`
+
+**Char driver**
+> `alloc_chrdev_region` → `cdev_init` + `cdev_add` → `class_create` → `device_create`  
+> File ops: `open/release/read/write/unlocked_ioctl` + `copy_*_user`  
+> Modern: put the above inside a `platform_driver`’s `probe`.
+
+That should give you a clean, interview-ready narrative. If you want me to expand any section (exact register state on ARM64 entry, FIT image details, `devm_` helpers, sysfs attributes, etc.) just say which part.
 
 
 

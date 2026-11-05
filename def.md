@@ -155,3 +155,31 @@ make -C $K ARCH=mips CROSS_COMPILE=mipsel-openwrt-linux-gnu- M=$PWD modules
 **modprobe** is a higher level wrapper that loads module by name from /lib/modules/$(unam -r)/, automatically resolving(via modules.dep by depmod) and loading all dependencies first
 
 
+# readl writel
+`readl()` and `writel()` are the **bus-independent MMIO accessors** in the Linux kernel for reading and writing **32-bit values** to/from memory-mapped device registers. They are defined in `<linux/io.h>` and are the recommended way to access hardware registers in portable drivers.
+
+Key behaviors:
+
+- **Endianness**: They perform a little-endian ↔ CPU byte-order conversion (e.g. `cpu_to_le32` / `le32_to_cpu`), since PCI and most on-chip peripherals are little-endian.
+- **Memory barriers**: `readl()` inserts an `rmb()` (read memory barrier) and `writel()` inserts a `wmb()` (write memory barrier) so the compiler/CPU cannot reorder the MMIO access relative to other memory operations.
+- **Cache bypass**: On architectures that require it, they ensure the access bypasses the CPU cache (e.g. non-temporal stores on x86).
+
+They operate on a `void __iomem *` pointer, which you obtain by calling `ioremap()` on a physical device address. Direct pointer dereferencing of such a region is not allowed.
+
+**Variants you'll also see:**
+
+| Function | Barriers | Endian swap | Use case |
+|---|---|---|---|
+| `readl()` / `writel()` | Yes | Yes (LE) | Standard MMIO register access |
+| `readl_relaxed()` / `writel_relaxed()` | No | Yes (LE) | When ordering is guaranteed by other means |
+| `__raw_readl()` / `__raw_writel()` | No | No | RAM behind an MMIO bus; no ordering or endianness guarantees |
+
+A typical driver usage pattern:
+
+```c
+void __iomem *regs = ioremap(phys_base, size);
+writel(value, regs + CONTROL_REG);
+u32 status = readl(regs + STATUS_REG);
+iounmap(regs);
+```
+
