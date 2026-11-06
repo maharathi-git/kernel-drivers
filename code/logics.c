@@ -162,4 +162,13 @@ unsigned int rotateRight(unsigned int n, int k) {
     return (n >> k) | (n << (32 - k));
     return 0;
 }
+
+x |=  (1u << n);     // set
+x &= ~(1u << n);     // clear
+x ^=  (1u << n);     // toggle
+(x >> n) & 1         // test
+x & (x-1)            // clears the lowest set bit → count set bits: while(x){x&=x-1;c++;}
+(x & (x-1)) == 0     // power of 2 (x != 0)
+x & -x               // isolate the lowest set bit
+
 `

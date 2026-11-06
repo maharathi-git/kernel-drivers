@@ -87,6 +87,96 @@ int is_palindrome(const char *s) {
     return 1;
 }
 
+void *my_memcpy(void *d, const void *s, size_t n) {       // undefined if regions overlap
+    unsigned char *dp = d; const unsigned char *sp = s;
+    while (n--) *dp++ = *sp++;
+    return d;
+}
+
+void *my_memmove(void *d, const void *s, size_t n) {      // safe for overlap
+    unsigned char *dp = d; const unsigned char *sp = s;
+    if (dp < sp) { while (n--) *dp++ = *sp++; }           // copy forward
+    else { dp += n; sp += n; while (n--) *--dp = *--sp; } // copy backward
+    return d;
+}
+
+void *my_memset(void *p, int c, size_t n) {
+    unsigned char *q = p;
+    while (n--) *q++ = (unsigned char)c;
+    return p;
+}
+
+int my_memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *x = a, *y = b;
+    for (; n; n--, x++, y++) if (*x != *y) return *x - *y;
+    return 0;
+}
+
+void reverse_words(char *s) {
+    if (!*s) return;
+    rev(s, s + strlen(s) - 1);
+    char *w = s;
+    for (char *p = s; ; p++) {
+        if (*p == ' ' || *p == '\0') {
+            rev(w, p - 1);
+            w = p + 1;
+            if (!*p) break;
+        }
+    }
+}
+
+int is_anagram(const char *a, const char *b) {
+    int cnt[256] = {0};
+    while (*a) cnt[(unsigned char)*a++]++;
+    while (*b) cnt[(unsigned char)*b++]--;
+    for (int i = 0; i < 256; i++) if (cnt[i]) return 0;
+    return 1;
+}
+
+int first_unique(const char *s) {
+    int cnt[256] = {0};
+    for (const char *p = s; *p; p++) cnt[(unsigned char)*p]++;
+    for (int i = 0; s[i]; i++) if (cnt[(unsigned char)s[i]] == 1) return i;
+    return -1;
+}
+
+void remove_dups_inplace(char *s) {
+    unsigned char seen[256] = {0};
+    char *w = s;
+    for (; *s; s++)
+        if (!seen[(unsigned char)*s]) { seen[(unsigned char)*s] = 1; *w++ = *s; }
+    *w = '\0';
+}
+
+void remove_char(char *s, char c) {
+    char *w = s;
+    for (; *s; s++) if (*s != c) *w++ = *s;
+    *w = '\0';
+}
+
+int is_rotation(const char *a, const char *b) {
+    if (strlen(a) != strlen(b)) return 0;
+    char *t = malloc(2 * strlen(a) + 1);
+    strcpy(t, a); strcat(t, a);
+    int r = strstr(t, b) != NULL;
+    free(t);
+    return r;
+}
+
+void compress(const char *s, char *out) {
+    while (*s) {
+        char c = *s; int n = 0;
+        while (*s == c) { n++; s++; }
+        out += sprintf(out, "%c%d", c, n);
+    }
+}
+
+// Binary string of a number
+void print_bin(unsigned n) { for (int i = 31; i >= 0; i--) putchar((n >> i) & 1 ? '1' : '0'); }
+// Print a string without a loop
+void print_rec(const char *s) { if (*s) { putchar(*s); print_rec(s + 1); } }
+// strlen without a loop or a counter (recursion)
+size_t len_rec(const char *s) { return *s ? 1 + len_rec(s + 1) : 0; }
 int main(void)
 {
 	char *string = "himalayalu";
