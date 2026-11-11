@@ -45,19 +45,19 @@ The `file_operations` structure (`f_ops`) represents all the possible file-relat
 - `write`
 - `ioctl_unlocked`
 
-	`
-	static const int file_operations fops_dev = {
-		.open = open_dev,
-		.release = release_dev,
-		.read = read_dev,
-		.write = write_dev,
-	};
-	static struc platform_device hello_dev = {
-		...
-	.fops = fops_dev,  /* connect to the drivers functionality*/
-		...
-	};
-	`
+`
+static const int file_operations fops_dev = {
+	.open = open_dev,
+	.release = release_dev,
+	.read = read_dev,
+	.write = write_dev,
+};
+static struc platform_device hello_dev = {
+	...
+.fops = fops_dev,  /* connect to the drivers functionality*/
+	...
+};
+`
 when a userspace process opens device file and invokes, say `read`, the kernel VFS layer will follow the pointers(`filp->f_ops->open()`) and invokes the function, `read_dev()`, handing over the control to the driver.
 we don't need to populate the every member of `f_ops`. if a userspace process tries to access invoke unsupported method, VFS will detect the method pointer as NULL and returns a negetive integer, and glibc will multiply it by -1 and calling userspace errno is set
 
@@ -88,22 +88,23 @@ static ssize_t read_dev(struct file *filp, char __user *buf, size_t n, loff_t *o
 #include <linux/uaccess.h>
 unsigned long copy_to_user(void __user *to, const void *from, unsigned long n);
 unsigned long copy_from_user(void *to, const void __user *from, unsigned long n);
-	staic ssize_t read_dev(struct file *filp, char __user *buf, size_t n, loff_t *off)
-	{
-		char *kbuf = kzalloc(...);
-		...
-		if (copy_to_user(buf, kbuf, n)) {
-			dev_warn(dev, "copy_to_user() failed\n");
-			goto read_fail;
-		}
-		...
-		return n;
-	read_fail:
-		kfree(kbuf);
-		return -EIO;
+staic ssize_t read_dev(struct file *filp, char __user *buf, size_t n, loff_t *off)
+{
+	char *kbuf = kzalloc(...);
+	...
+	if (copy_to_user(buf, kbuf, n)) {
+		dev_warn(dev, "copy_to_user() failed\n");
+		goto read_fail;
 	}
+	...
+	return n;
+read_fail:
+	kfree(kbuf);
+	return -EIO;
+}
 `
-both the routines(copy_[from|to]_user()) might, during, their run, cause the process context to page fault and thus sleep; hence they can only be used in process context where it's safe to sleep and never in any kind of atomic or interrupt context
+
+both the routines(copy_[from|to]\_user()) might, during, their run, cause the process context to page fault and thus sleep; hence they can only be used in process context where it's safe to sleep and never in any kind of atomic or interrupt context
 
 `struct drv_ctx {
 	struct device *dev;
@@ -115,6 +116,37 @@ both the routines(copy_[from|to]_user()) might, during, their run, cause the pro
 };
 static struct drv_ctx *ctx;
 `
+a simple 'driver context' private data structure.
+
+---
+## user-kernal communication pathways
+the following are the ways to interface between the user and kernel space:
+- `procfs`
+- `sysfs`
+- `debugfs`
+- `netlink`
+- `ioctl`
+- **procfs** is often used for status reporting and debugging core kernel systems.
+    - it is a virtual fs, mounted at `/proc`, and it's content is in ram and volatile.
+    - `procfs` is an Application Binary Interface, the kernel community doesn't guarantee that it remains stable, so it off-bounds to driver authors
+
+- **sysfs** is a the modern device model, it consists a series of complex hierarchial trees modelling all the device on present on the system. `sysfs` encompases the following:
+    - every bus present on the system 
+    - every device present on every bus
+    - every device driver bound to a device on bus
+- thus it's not just peripheral devices but also the underlying system buses, the devices on each bus and the device driver bound or that will bind to a device, that are created at runtime and maintained by the device model.
+- whenever a device surfaces, the driver core generates the required virtual files under sysfs tree
+
+    
+    `device_create_file(struct device *dev, const struct device_attribute *attr);`
+
+
+
+
+
+
+
+
 
 
 
@@ -134,84 +166,214 @@ static struct drv_ctx *ctx;
 
 ## Char device driver skeleton
 
+These five functions form the standard registration sequence for a Linux character device driver:
+
+| API | Purpose |
+|-----|---------|
+| `alloc_chrdev_region()` | Dynamically allocates a range of (major, minor) device numbers |
+| `cdev_alloc()` | Allocates a `struct cdev` in memory |
+| `cdev_add()` | Makes the cdev live in the kernel — its file ops become reachable |
+| `class_create()` | Creates a device class under `/sys/class/` |
+| `device_create()` | Creates a device node under the class; triggers **udev** to create `/dev/<name>` |
+
+---
+
+### `alloc_chrdev_region()`
+
+```c
+int alloc_chrdev_region(dev_t *dev, unsigned baseminor, unsigned count, const char *name);
+```
+
+| Arg | Meaning |
+|-----|---------|
+| `dev` | **Output** — receives the first assigned `(major, minor)` pair |
+| `baseminor` | First minor number in the requested range (usually `0`) |
+| `count` | Number of consecutive minor numbers to reserve |
+| `name` | Human-readable name for the device/driver (shown in `/proc/devices`) |
+
+The **major number is chosen dynamically** by the kernel. Returns `0` on success, negative errno on failure.
+
+---
+
+### `cdev_alloc()`
+
+```c
+struct cdev *cdev_alloc(void);
+```
+
+No arguments. Allocates and returns a `struct cdev`, or `NULL` on failure. After allocation you must:
+- Set `cdev->ops = &my_fops;`
+- Set `cdev->owner = THIS_MODULE;`
+
+(Alternatively, embed a `struct cdev` in your own struct and use `cdev_init()` instead.)
+
+---
+
+### `cdev_add()`
+
+```c
+int cdev_add(struct cdev *p, dev_t dev, unsigned count);
+```
+
+| Arg | Meaning |
+|-----|---------|
+| `p` | The initialized `struct cdev` |
+| `dev` | First device number (major+minor) this cdev is responsible for |
+| `count` | Number of consecutive minor numbers covered |
+
+Once this succeeds the device is **live** — the kernel will dispatch `open`/`read`/`write`/`close` to your `file_operations`. Returns `0` or negative errno.
+
+---
+
+### `class_create()`
+
+```c
+struct class *class_create(struct module *owner, const char *name);
+// (kernel ≥ 6.4 simplified to class_create(const char *name))
+```
+
+| Arg | Meaning |
+|-----|---------|
+| `owner` | Usually `THIS_MODULE`; prevents module unload while class is in use |
+| `name` | Class name — creates `/sys/class/<name>/` |
+
+Returns a `struct class *` (check with `IS_ERR()`). This is what **udev** watches to decide it should create a device node.
+
+---
+
+### `device_create()`
+
+```c
+struct device *device_create(struct class *class, struct device *parent,
+                             dev_t devt, void *drvdata,
+                             const char *fmt, ...);
+```
+
+| Arg | Meaning |
+|-----|---------|
+| `class` | The class returned by `class_create()` |
+| `parent` | Parent device, or `NULL` |
+| `devt` | The device number (same one from `alloc_chrdev_region`) |
+| `drvdata` | Driver-private data pointer (usually `NULL`) |
+| `fmt, ...` | Printf-style format for the device node name (e.g. `"mydev%d"`) |
+
+Creates `/sys/class/<class>/<name>/` and emits a **uevent**; userspace **udev** (or mdev) then creates the actual `/dev/<name>` node. Returns `struct device *` or `ERR_PTR(-errno)`.
+
+---
+
+### Typical init sequence
+
+```c
+alloc_chrdev_region(&devt, 0, 1, "mydev");   // 1. get a device number
+cdev = cdev_alloc();                          // 2. get a cdev
+cdev->ops   = &my_fops;
+cdev->owner = THIS_MODULE;
+cdev_add(cdev, devt, 1);                      // 3. make it live
+my_class = class_create(THIS_MODULE, "mydev"); // 4. create class
+device_create(my_class, NULL, devt, NULL, "mydev0"); // 5. udev → /dev/mydev0
+```
+
+Cleanup is the reverse: `device_destroy()` → `class_destroy()` → `cdev_del()` → `unregister_chrdev_region()`.
+
+
+
 ```c
 #include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/printk.h>
+#include <linux/platform_device.h>
 #include <linux/fs.h>
 #include <linux/cdev.h>
-#include <linux/device.h>
-#include <linux/uaccess.h>
 
-#define DEV_NAME "mychar"
-#define BUF_SZ 1024
+#define NAME "gt2"
 
-static dev_t devno;
-static struct cdev my_cdev;
-static struct class *my_class;
-static char kbuf[BUF_SZ];
-static size_t kbuf_len;
+static struct cdev *gt2;
+static dev_t mydev;
+static struct class *gt2_class;
 
-static int my_open(struct inode *i, struct file *f)    { pr_info("open\n");  return 0; }
-static int my_release(struct inode *i, struct file *f) { pr_info("close\n"); return 0; }
+static int gt2_open(struct inode *indoe, struct file *file) {
+    pr_info("%s() invoked\n", __func__);
+    return 0;
+}
 
-static ssize_t my_read(struct file *f, char __user *ubuf, size_t len, loff_t *off)
-{
-    if (*off >= kbuf_len) return 0;                       // EOF
-    if (len > kbuf_len - *off) len = kbuf_len - *off;
-    if (copy_to_user(ubuf, kbuf + *off, len)) return -EFAULT;
-    *off += len;
+static int gt2_release(struct inode *inode, struct file *file) {
+    pr_info("%s() invoked\n", __func__);
+    return 0;
+}
+
+static ssize_t gt2_write(struct file *fp, const char __user *buf, size_t len, loff_t *offset) {
+    pr_info("%s() invoked: recieved %d bytes\n", __func__, len);
     return len;
 }
 
-static ssize_t my_write(struct file *f, const char __user *ubuf, size_t len, loff_t *off)
-{
-    if (len > BUF_SZ) len = BUF_SZ;
-    if (copy_from_user(kbuf, ubuf, len)) return -EFAULT;
-    kbuf_len = len;
+static ssize_t gt2_read(struct file *fp, char __user *buf, size_t len, loff_t *offset) {
+    pr_info("%s() invoked: read %d bytes\n", __func__, len);
     return len;
 }
 
-static const struct file_operations fops = {
-    .owner   = THIS_MODULE,
-    .open    = my_open,
-    .release = my_release,
-    .read    = my_read,
-    .write   = my_write,
+static struct file_operations fops = {
+    .owner = THIS_MODULE,
+    .read  = gt2_read,
+    .write = gt2_write,
+    .open = gt2_open,
+    .release = gt2_release
 };
 
-static int __init my_init(void)
-{
-    int ret = alloc_chrdev_region(&devno, 0, 1, DEV_NAME);   // dynamic major/minor
-    if (ret) return ret;
+static int gt2_probe(void) {
+    int ret = 0, minor = 0;
 
-    cdev_init(&my_cdev, &fops);
-    my_cdev.owner = THIS_MODULE;
-    ret = cdev_add(&my_cdev, devno, 1);
-    if (ret) goto err_region;
+    ret = alloc_chrdev_region(&mydev, minor, 0, NAME);
+    if (ret < 0) {
+        pr_err("alloc_chrdev_region failed\n");
+        return ret;
+    }
 
-    my_class = class_create(DEV_NAME);          // kernel >= 6.4; older: class_create(THIS_MODULE, DEV_NAME)
-    if (IS_ERR(my_class)) { ret = PTR_ERR(my_class); goto err_cdev; }
+    gt2 = cdev_alloc();
+    cdev_init(gt2, &fops);
+    gt2->owner = THIS_MODULE;   // ← important: prevents module unload while open
 
-    device_create(my_class, NULL, devno, NULL, DEV_NAME);    // creates /dev/mychar via udev/devtmpfs
+    ret = cdev_add(gt2, mydev, 1);
+    if (ret < 0) {
+        pr_err("error registering device driver\n");
+        goto err_cdev;
+    }
+
+    /* Create device class and node — this is what was missing */
+    gt2_class = class_create(NAME);
+    if (IS_ERR(gt2_class)) {
+        ret = PTR_ERR(gt2_class);
+        pr_err("class_create failed\n");
+        goto err_class;
+    }
+
+    device_create(gt2_class, NULL, mydev, NULL, NAME);
+
+    pr_info("driver registered %s (major=%d)\n", NAME, MAJOR(mydev));
     return 0;
 
-err_cdev:   cdev_del(&my_cdev);
-err_region: unregister_chrdev_region(devno, 1);
+err_class:
+    cdev_del(gt2);
+err_cdev:
+    unregister_chrdev_region(mydev, 1);
     return ret;
 }
 
-static void __exit my_exit(void)
-{
-    device_destroy(my_class, devno);
-    class_destroy(my_class);
-    cdev_del(&my_cdev);
-    unregister_chrdev_region(devno, 1);
+static void gt2_remove(void) {
+    device_destroy(gt2_class, mydev);   // ← remove /dev/gt2
+    class_destroy(gt2_class);           // ← remove /sys/class/gt2_drv
+    cdev_del(gt2);
+    unregister_chrdev_region(mydev, 1);
+    pr_info("%s: device detached\n", __func__);
 }
 
-module_init(my_init);
-module_exit(my_exit);
-MODULE_LICENSE("GPL");
+module_init(gt2_probe);
+module_exit(gt2_remove);
+
+MODULE_AUTHOR("nikhileshwar");
+MODULE_DESCRIPTION("a simple char driver");
+MODULE_LICENSE("Dual MIT/GPL");
 ```
-**Flow to say aloud:** allocate the device number → init and add the cdev with fops → create the class and device node → the user opens `/dev/mychar` → syscalls dispatch through `file_operations`. Cleanup runs in reverse order. Mention `ioctl` (`.unlocked_ioctl`) and `poll` as extensions, and a mutex around `kbuf` for concurrent access.
+**Flow to say aloud:** allocate the device number → init and add the cdev with fops → create the class and device node → the user opens `/dev/gt2` → syscalls dispatch through `file_operations`. Cleanup runs in reverse order. Mention `ioctl` (`.unlocked_ioctl`) and `poll` as extensions, and a mutex around `kbuf` for concurrent access.
 
 ---
 
