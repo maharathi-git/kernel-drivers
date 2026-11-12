@@ -2027,3 +2027,845 @@ For a module you need `CONFIG_DEBUG_INFO`, and the offset is relative to the mod
 6. **Fix, then verify** the original reproduction, and add a test or a log message so it is caught next time.
 
 **Tie to your own work:** "On the EIP93, the algorithms registered but IPsec failed with `-EINVAL`. The kernel's crypto self-tests were disabled by default in OpenWrt. Turning them on made the failing call visible, which let me narrow the bug to the exact function. That is the same approach: make the system tell you where it fails, instead of guessing."
+
+## 19. Project material: EIP93 hardware crypto driver (Q1, Q35, Q36)
+
+This is your flagship project. Know it cold, and keep the numbers exactly as on your resume. Where a technical cause below is marked "check", confirm it against your own patch before the interview, because the panel will ask about exact lines.
+
+### 19.1 The 90-second pitch
+
+> "Our MT7621A router has a hardware crypto engine, the Inside Secure EIP93. In software, IPsec on this 880 MHz MIPS core gave only about 37 Mbit/s, so I worked on enabling the engine through the Linux kernel crypto API.
+>
+> OpenWrt had a backported driver. The algorithms registered, but installing an IPsec security association failed with `-EINVAL` for the AEAD algorithms. OpenWrt disables the kernel crypto self-tests for boot speed, so I enabled them, and they showed exactly which call failed.
+>
+> I found two defects. One was a `container_of` path error in `mtk_aead_setkey` that returned `-EINVAL`. The other was a wrong `CRYPTO_ALG_ASYNC` mask in `eip93_hmac_setkey` that returned `-ENOENT`. Rather than carry patches on a vendor backport, I replaced it with the mainline Linux 6.15 `inside-secure/eip93` driver and fixed the issues on top. After that, AES-CBC, AES-CTR and HMAC-SHA1 registered and passed the self-tests, and a real IPsec tunnel used the hardware.
+>
+> With iperf3, throughput went from about 37 Mbit/s in software to about 155 Mbit/s with AES-CBC plus HMAC-SHA1 and about 228 Mbit/s with AES-CTR plus HMAC-SHA1, a 4 to 6 times improvement."
+
+### 19.2 Background you must be able to explain
+
+- **What the EIP93 is:** a security accelerator block inside the SoC. It does AES, DES and 3DES encryption and MD5, SHA-1 and SHA-2 hashing and HMAC in hardware. It works from **descriptor rings in memory** and **DMA**, and raises an **interrupt** when a request finishes.
+- **Why offload:** a 880 MHz MIPS core spends most of its time in AES and SHA when encrypting packets. Hardware frees the CPU for routing and applications.
+- **Where it fits:** applications and strongSwan configure IPsec, the kernel's XFRM layer builds ESP packets and calls the **kernel crypto API**, and the driver implements that API for the hardware.
+
+### 19.3 The kernel crypto API model (Q35)
+
+| Concept | Meaning |
+| --- | --- |
+| Algorithm types | `skcipher` (a cipher such as `cbc(aes)`), `ahash` (a hash such as `hmac(sha1)`), `aead` (encrypt and authenticate together, such as `authenc(hmac(sha1),cbc(aes))`) |
+| Names | `cra_name` is the generic name ("cbc(aes)"). `cra_driver_name` is the implementation (for example "cbc-aes-eip93"). |
+| Priority | `cra_priority`. When several implementations share a `cra_name`, the highest priority is chosen. A hardware driver sets a high value (around 300) so it wins over the software one (100). |
+| Async flag | `CRYPTO_ALG_ASYNC` means the call returns `-EINPROGRESS` and the result arrives later through a callback. |
+| Registration | `crypto_register_skcipher`, `crypto_register_ahash`, `crypto_register_aead` |
+| Lookup | `crypto_alloc_aead(name, type, mask)` |
+
+**Template trick used by drivers:** one template structure holds the algorithm, and the driver finds its template from the transform with `container_of`.
+
+**What `container_of` does:** given a pointer to a member, it computes the address of the whole structure by subtracting the member's offset. A driver uses it to get from the kernel's generic `struct crypto_alg` (or `aead_alg`) back to its own template. If you name the **wrong member or the wrong union arm** in the macro (for example the skcipher arm for an AEAD algorithm), the subtraction uses the wrong offset, the result is a garbage template pointer, and the flags or fields read from it are wrong. The driver then rejects the key or the request, which showed up as `-EINVAL` from `mtk_aead_setkey`. *(Check against your patch: say exactly which member you corrected.)*
+
+**Why the wrong `CRYPTO_ALG_ASYNC` mask gave `-ENOENT`:**
+
+- `crypto_alloc_*(name, type, mask)` matches an algorithm only if `(cra_flags ^ type) & mask == 0`. The bits set in `mask` must be **equal** to the same bits in `type`.
+- If a driver passes `CRYPTO_ALG_ASYNC` as the **mask** with `type` 0, it asks for **synchronous only** implementations.
+- This driver registers **only async** algorithms, so nothing matches, and the lookup returns `-ENOENT` (no such algorithm). The fix is to pass the correct type and mask so the async implementation is allowed. *(Say precisely which call and which argument you changed.)*
+
+### 19.4 The async request flow (say it in order)
+
+1. IPsec (XFRM) calls `crypto_aead_encrypt(req)`.
+2. The driver builds a **command descriptor** with the key and state record, **maps** the source and destination buffers for DMA (`dma_map_sg`), and puts the descriptor in the **command ring**.
+3. It writes a register to tell the engine, and returns `-EINPROGRESS`, so the CPU is free.
+4. The engine reads the descriptor, runs AES and HMAC, and writes results to the **result ring**.
+5. The engine raises an **interrupt**. The handler acknowledges it and defers work to a bottom half.
+6. The bottom half unmaps the buffers, checks the result, and calls the request's completion callback (`aead_request_complete`), which lets the network stack continue.
+7. If the ring is full, the driver returns `-EBUSY` (backlog) or the request waits. Handling this properly matters for throughput (see 19.6).
+
+This is why the driver is **async only**: the hardware cannot finish inside the calling function.
+
+### 19.5 How you debugged it (Q1)
+
+1. **Symptom:** algorithms listed in `/proc/crypto`, but installing the IPsec SA failed with `-EINVAL` from netlink, for AEAD algorithms.
+2. **Enabled the crypto self-tests:** OpenWrt turns them off to save boot time (`CONFIG_CRYPTO_MANAGER_DISABLE_TESTS`). With tests on, registration itself failed, and the log named the failing call.
+3. **Isolated:** registered only the cipher algorithms, which worked, but throughput over IPsec was not as expected, so the problem was deeper than one function.
+4. **Looked at upstream:** checked the OpenWrt forum (nothing), then the kernel history for the driver, and found it had been reworked in mainline.
+5. **Replaced the driver** with the 6.15 version. It did not probe at first, because the `compatible` string had changed, so I updated the DTS node.
+6. **Self-tests then caught the remaining AEAD failure**, which led to the mask bug.
+7. **Verified:** self-tests passed, a real SA was installed, and traffic flowed. I confirmed the hardware was used by checking `/proc/crypto` (driver name and priority) and `/proc/interrupts` (counts rising during iperf3).
+
+### 19.6 Numbers and the bottleneck (Q36)
+
+| Case | Throughput |
+| --- | --- |
+| Software crypto baseline | about 37 Mbit/s |
+| EIP93, AES-128-CBC with HMAC-SHA1 | about 155 Mbit/s (4 times) |
+| EIP93, AES-128-CTR with HMAC-SHA1 | about 228 Mbit/s (6 times) |
+| AES-128-GCM | about 58 Mbit/s. Likely not offloaded by this engine, so it ran in software. *(Check `/proc/crypto` for the driver name.)* |
+
+**Why two numbers (155 and 228)?** They are different cipher modes. CBC encryption is chained: each block depends on the previous ciphertext, and ESP must pad to the block size. CTR is a stream mode with no chaining dependency and no padding, so it is cheaper per packet and better suited to a pipelined engine. Say that plainly, and add: "I measured it, and I would validate the cause with a per-mode comparison at the same packet size."
+
+**Where is the bottleneck?** Even with the crypto in hardware, the CPU still does everything else per packet: the IP and ESP processing, copying, DMA mapping and cache maintenance, descriptor setup, interrupts, and iperf3 itself in user space. On a small MIPS core at this speed, **per-packet overhead** limits throughput, not the AES speed. The retransmits I saw suggest the path is not clean (queue full or drops).
+
+**How to improve it (name three or four):**
+
+- **Batch and pipeline:** keep several requests in flight, and use deeper rings so the engine is never idle waiting for the CPU.
+- **Interrupt coalescing or polling:** reduce the interrupt rate, as NAPI does for network drivers.
+- **Handle ring-full properly:** use the crypto API backlog so requests queue instead of dropping, which also cuts retransmits.
+- **IRQ affinity:** put the crypto interrupt on a different core than the network interrupts. MT7621 has multiple threads.
+- **Reduce copies and mapping cost:** use scatter-gather rather than linearizing, and avoid extra cache flushes.
+- **Use larger MTU or GSO** where the network allows it, to cut per-packet work.
+- **Profile first** with `perf` or `top` to see whether the CPU is saturated.
+
+### 19.7 Follow-up questions and honest answers
+
+- *Why did you replace the whole driver instead of patching the backport?* The backport had more than one defect and was out of step with upstream. Moving to the maintained mainline driver means fewer private patches, easier future upgrades, and a path to upstream my fixes.
+- *What did you test?* Self-tests, a real IPsec SA with strongSwan, iperf3 throughput against the software baseline, and a check that the hardware path was actually used.
+- *What is still open?* Retransmits on the test path, and GCM not accelerated. I plan to submit the work as an OpenWrt patch.
+- *What would you do differently?* Turn on the self-tests on day one, and add a throughput regression test to the build.
+
+## 20. Project material: dying gasp / power-fail interrupt (Q37)
+
+### 20.0 Be accurate about what you validated (read first)
+
+Your resume says "in progress" and ends with "validation of interrupt delivery on supply loss". A 20-year engineer will ask: "On what hardware did you validate it, and how long did the supply last?"
+
+- If you proved it on a real hold-up circuit with a real supply drop, say so with the measured numbers.
+- If the hold-up circuit is still a proof of concept or not yet on your board, say exactly that: "The driver and interrupt path are implemented and tested with a simulated or bench-driven signal. The hold-up circuit is being finalized with the hardware team." Reword the resume line to match.
+- Honest and precise beats impressive and wrong. They will respect "here is what is done, here is what is pending".
+
+### 20.1 Definitions
+
+- **Dying gasp:** a last-moment notification sent by a device when it detects its power is failing, so the operator can tell "power lost" from "link or device fault". The name comes from DSL and telecom equipment.
+- **Power-fail detection:** a hardware comparator or voltage supervisor watches the **input** voltage, upstream of the regulators. When it drops below a threshold, it drives a signal to a GPIO on the SoC.
+- **Hold-up:** a capacitor (or supercapacitor) stores enough energy to keep the board running for a short time after the input disappears. That time is your **window** to react.
+
+### 20.2 Architecture (draw this)
+
+1. DC input, then a bulk capacitor for hold-up, then the regulators that make the SoC rails.
+2. A **voltage supervisor or comparator** watches the input before the regulators and has hysteresis to avoid chatter.
+3. Its output goes to an SoC **GPIO pin** configured as an interrupt input.
+4. The **kernel driver** takes a GPIO interrupt on the falling edge (or active level), does the minimum in the handler, and wakes a thread.
+5. A **user-space daemon** (for example the one that sends SMS or a network alert) is told through the device node, and sends the notification.
+
+### 20.3 How much time do you have? (the question to expect)
+
+The window is set by the stored energy and the load:
+
+```latex
+E = \tfrac{1}{2} C \left(V_{start}^{2} - V_{min}^{2}\right), \qquad t_{hold} = \frac{E}{P_{load}}
+```
+
+**Illustrative example (use your own numbers):** C = 1000 µF, input falls from 12 V to the regulator's minimum of 8 V. E = 0.5 × 0.001 × (144 − 64) = 0.04 J. At a 4 W load, t = 0.04 / 4 = **10 ms**.
+
+**What this means for the design:**
+
+- The window is typically **milliseconds to tens of milliseconds** with a capacitor, so the interrupt must be handled quickly, and the response must be short and prepared in advance.
+- Detection latency (comparator plus interrupt entry) is **microseconds**, which is small against the window. The slow part is the notification itself.
+- A cellular SMS takes far longer than a typical hold-up window if it needs registration and several AT commands. Options: keep the modem already registered and the message pre-built, send the minimum AT sequence, **cut other loads** (LEDs, Ethernet PHYs) to stretch the window, give the modem its own hold-up, or use a bigger capacitor or supercapacitor or a battery.
+- **Measure it:** scope the input rail and the power-fail GPIO, and toggle a spare GPIO at handler entry to measure interrupt latency. Report the real numbers.
+
+### 20.4 What to do and not do in the handler
+
+**Do (fast, atomic):**
+
+- Confirm the event (read the pin level) and take a timestamp.
+- Set a flag, then wake a thread or a waiting reader.
+- Reduce load if you can (turn off a non-essential output).
+- Use a threaded IRQ, or a very short hard handler that wakes a high-priority thread. Threaded IRQ threads run at real-time priority by default.
+- On an AIC platform such as the SAMA5D2, give the interrupt the **highest priority** in the DTS (the third cell).
+
+**Do not:**
+
+- **Sleep** (`mutex_lock`, `msleep`, blocking I2C or AT command I/O) in the hard handler.
+- **Write to flash** (NOR or NAND erase and write take milliseconds, and a write cut by power loss can corrupt the filesystem).
+- Print on a slow serial console (a long `printk` eats the window).
+- Loop waiting on hardware without a timeout.
+- Take locks that a sleeping path may hold.
+
+**Glitches:** a brownout can dip and recover. Use comparator hysteresis, a short confirmation read, and handle "power restored" (the rising edge) by cancelling the pending action. Decide in advance whether you trigger on every dip.
+
+### 20.5 Device tree and driver skeleton
+
+```dts
+power-fail {
+    compatible = "vendor,power-fail";
+    pwrfail-gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;     /* supervisor output, low when power is failing */
+};
+```
+
+```c
+struct pf {
+    struct gpio_desc *gpio;
+    wait_queue_head_t wq;
+    atomic_t fired;
+    ktime_t ts;
+    struct miscdevice misc;
+};
+
+static irqreturn_t pf_irq(int irq, void *data)          /* hard handler: very short */
+{
+    struct pf *p = data;
+
+    p->ts = ktime_get();
+    atomic_set(&p->fired, 1);
+    wake_up_interruptible(&p->wq);                     /* wake readers and pollers */
+    return IRQ_WAKE_THREAD;                            /* optional deferred work */
+}
+
+static irqreturn_t pf_thread(int irq, void *data)       /* thread: may sleep */
+{
+    struct pf *p = data;
+
+    kobject_uevent(&p->misc.this_device->kobj, KOBJ_CHANGE);   /* tell user space */
+    return IRQ_HANDLED;
+}
+
+static __poll_t pf_poll(struct file *f, poll_table *wait)
+{
+    struct pf *p = f->private_data;
+
+    poll_wait(f, &p->wq, wait);
+    return atomic_read(&p->fired) ? (EPOLLIN | EPOLLRDNORM) : 0;
+}
+
+static int pf_probe(struct platform_device *pdev)
+{
+    struct pf *p = devm_kzalloc(&pdev->dev, sizeof(*p), GFP_KERNEL);
+    int irq, ret;
+
+    if (!p) return -ENOMEM;
+    init_waitqueue_head(&p->wq);
+
+    p->gpio = devm_gpiod_get(&pdev->dev, "pwrfail", GPIOD_IN);
+    if (IS_ERR(p->gpio)) return PTR_ERR(p->gpio);
+    irq = gpiod_to_irq(p->gpio);
+    if (irq < 0) return irq;
+
+    ret = devm_request_threaded_irq(&pdev->dev, irq, pf_irq, pf_thread,
+                                    IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "pwrfail", p);
+    /* register the misc device with .poll = pf_poll, then platform_set_drvdata */
+    return ret;
+}
+```
+
+**Sequence to say:** "The edge raises an interrupt through the GPIO controller and the interrupt controller. The hard handler timestamps and wakes the waiters in microseconds. A thread or the user-space daemon does the slow part, sending the notification."
+
+### 20.6 Long-press factory reset (same area)
+
+- **Simple approach:** use the `gpio-keys` driver with `linux,code` for the button, and let user space (OpenWrt's button handler) measure how long it is held.
+- **In-driver approach:** on the **press edge**, start a delayed work for N seconds. On the **release edge**, cancel it. If the work runs, the button was held long enough: trigger the reset (for example by notifying user space to run the factory reset).
+- **Debounce:** mechanical contacts bounce for a few milliseconds. Use `debounce-interval` in `gpio-keys` or a timer.
+- Use both edges (`IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING`) and check the pin level to know which edge it was.
+
+### 20.7 How to test without the final hardware
+
+- **`gpio-sim`** (configfs) or **`gpio-mockup`** simulates GPIO lines, so you can toggle a line from user space and exercise the whole interrupt path, handler and daemon included.
+- **Bench supply:** ramp the input down and watch the supervisor output and your GPIO on a scope.
+- **Latency test:** toggle a spare output at handler entry, and measure the time from the input edge on the scope.
+- **Check** `/proc/interrupts` for the counter, and that `poll()` wakes the daemon.
+
+### 20.8 Questions to expect
+
+- *Level or edge?* Edge (falling) is simple, but a level trigger with a mask in the handler avoids missing a fast pulse. Say which you chose and why.
+- *Why a threaded IRQ?* The hard handler stays tiny, and the notification path can sleep.
+- *Why not send the SMS directly in the interrupt?* It needs blocking serial I/O and takes far longer than a hard handler may run.
+- *What if the power comes back?* Handle the rising edge, cancel the pending notification, and re-arm.
+
+## 21. Project material: PCA9553 and I2C GPIO expander, SAMA5D2 NAND and UBIFS, NOR vs NAND, 5G modules (Q38 to Q41)
+
+### 21.1 PCA9553 and the I2C GPIO expander for LEDs (Q40)
+
+**First, know which chip you used, and say it precisely.** Two families are often mixed up:
+
+| Chip family | What it is | Linux driver |
+| --- | --- | --- |
+| **PCA9553** (also PCA9550, 51, 52, 54, 55 LED drivers) | I2C LED driver with 4 outputs. Each pin can be off, on, or blinking at one of two programmable rates, or it can be used as a plain input or output. | `drivers/leds/leds-pca955x.c` (`nxp,pca9553`) |
+| **PCA9555, PCA9534, PCA9538** and similar | I2C general-purpose I/O expander | `drivers/gpio/gpio-pca953x.c` (`nxp,pca9555`) |
+
+**PCA9553 key facts to say:**
+
+- 4-bit I2C-bus LED driver, two independent blink generators (a prescaler and a duty-cycle register each), a fixed 7-bit I2C address that depends on the variant (check the datasheet: it is `0x62` or `0x63`).
+- A selection register sets each pin's mode: off (high impedance), on (driven low, so an LED to the supply lights), blink on generator 0, or blink on generator 1. An input register reads the pin levels.
+- Outputs are open-drain style, so LEDs are usually **active low**, which is why the DTS flags matter.
+
+**Device tree for the LED driver:**
+
+```dts
+&i2c0 {
+    led-controller@62 {
+        compatible = "nxp,pca9553";
+        reg = <0x62>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        led@0 { reg = <0>; label = "router:green:wan"; default-state = "off"; };
+        led@1 { reg = <1>; label = "router:green:vpn"; };
+    };
+};
+```
+
+**Device tree if it is a true GPIO expander, with LEDs on top:**
+
+```dts
+exp: gpio@20 {
+    compatible = "nxp,pca9555";
+    reg = <0x20>;
+    gpio-controller;
+    #gpio-cells = <2>;
+};
+
+leds {
+    compatible = "gpio-leds";
+    led-wan  { label = "router:green:wan"; gpios = <&gpio0 5 GPIO_ACTIVE_LOW>; };   /* SoC pin */
+    led-lte  { label = "router:green:lte"; gpios = <&exp 3 GPIO_ACTIVE_LOW>; };    /* expander pin */
+    led-vpn  { label = "router:green:vpn"; gpios = <&exp 4 GPIO_ACTIVE_LOW>; linux,default-trigger = "heartbeat"; };
+};
+```
+
+**How to describe your project:** "The SoC did not have enough GPIOs for all the LEDs, so I added an I2C GPIO expander. I described its pins in the device tree and mapped LEDs on both the SoC GPIOs and the expander pins into the kernel LED subsystem, so they can be driven through the standard sysfs interface and LED triggers. I verified every line-to-LED mapping against the schematic and corrected pin assignments together with the hardware team."
+
+**Why expander GPIOs cannot be used from atomic context (Q40):**
+
+- Every read or write is an **I2C transaction**. The I2C core waits for the transfer to complete, which **sleeps** (it waits on an interrupt or a completion). Sleeping is forbidden in interrupt context or while holding a spinlock.
+- The driver marks the chip `gpio_chip.can_sleep = true`.
+- For such chips you must call `gpiod_set_value_cansleep()` and `gpiod_get_value_cansleep()` from **process context**. Calling the plain `gpiod_set_value()` on one triggers a warning.
+- For SoC-native memory-mapped GPIOs, the register access is quick and never sleeps, so the plain calls are fine.
+- **LED subsystem consequence:** LED triggers (heartbeat, netdev) fire from timers and softirqs, which are atomic. So the LED core and `gpio-leds` defer the actual write for a sleeping chip to a **workqueue**. In an LED driver you provide `brightness_set_blocking` (may sleep) rather than `brightness_set` (must not sleep).
+- **Interrupts from an expander:** its INT pin goes to an SoC GPIO, and the handler must be a **threaded IRQ** because it must read the expander over I2C.
+
+**How you verify (say these):** `i2cdetect -y 0` (is the address ACKed?), `ls /sys/bus/i2c/devices` (did the driver bind?), `echo 1 > /sys/class/leds/<name>/brightness`, `echo heartbeat > /sys/class/leds/<name>/trigger`, `cat /sys/kernel/debug/gpio`, `gpioinfo`.
+
+**If an LED does not light:** wrong polarity (active low), wrong pin number (schematic), I2C address wrong or pull-ups missing on SDA and SCL, the node is `status = "disabled"`, the driver is not bound, or another driver already owns the pin.
+
+**I2C basics (a 20-year engineer may ask):** two wires, SDA and SCL, both open-drain with pull-up resistors. A master starts a transfer with a START condition, sends a 7-bit address plus a read/write bit, the slave pulls SDA low to ACK, then data bytes follow, each ACKed, then STOP. Speeds are 100 kHz, 400 kHz and above. In Linux a client driver uses `i2c_transfer()` or `regmap`, and matches through `of_match_table` or `i2c_device_id`.
+
+### 21.2 SAMA5D2 NAND, UBI and UBIFS (Q38)
+
+**Layers (draw this):** NAND chip, then MTD (raw flash access), then **UBI** (volume management, wear leveling, bad-block handling), then **UBIFS** (the filesystem on a UBI volume).
+
+**Geometry words:**
+
+- **Page:** the smallest unit you can read or program (for example 2048 bytes of data plus a spare area, the OOB, for ECC and markers).
+- **PEB (physical eraseblock):** the smallest unit you can erase (for example 128 KiB, which is 64 pages).
+- **LEB (logical eraseblock):** what UBI exposes to the filesystem. UBI stores two headers at the start of each PEB (an erase-counter header and a volume-ID header), so **LEB size = PEB size minus the space for those headers**. For 128 KiB PEBs and 2 KiB pages, the LEB is 126976 bytes (126 KiB).
+
+**Why the LEB and PEB sizes must match the NAND (Q38):** the filesystem image is laid out in LEBs. If the image uses the wrong LEB size or minimum I/O size, the volume does not fit the real eraseblocks, UBI fails to attach ("bad VID header offset" style errors), UBIFS cannot mount, or space is wasted, and misaligned writes can fail or corrupt data.
+
+```
+mkfs.ubifs -r rootfs/ -m 2048 -e 126976 -c 2048 -o rootfs.ubifs     # -m min I/O (page), -e LEB size, -c max LEBs
+ubinize -o rootfs.ubi -m 2048 -p 128KiB -s 2048 ubinize.cfg          # -p PEB size, -s sub-page size
+```
+
+**Why UBI and UBIFS, not JFFS2 or ext4, on raw NAND:**
+
+| Filesystem | Problem on raw NAND |
+| --- | --- |
+| ext4 (on `mtdblock`) | Assumes a reliable block device with random rewrites. NAND must be erased before it is written, has bad blocks, and wears out. No wear leveling, so frequently written blocks die early. |
+| JFFS2 | Works on raw flash, but scans the whole device at mount, so mount time and RAM use grow with size. Poor scaling above a few tens of MB. |
+| **UBIFS on UBI** | UBI does wear leveling across the whole device and handles bad blocks. UBIFS keeps its index on flash and uses a journal, so mounts quickly and scales to large NAND. It supports write-back caching and compression. It needs more RAM and a minimum size. |
+
+**Bad blocks:** NAND blocks can be bad from the factory (marked in the spare area) or become bad through wear (a failed erase or program). The kernel and U-Boot keep a bad-block table, and they skip those blocks. `nand erase` skips known bad blocks, but a "scrub" erases markers and destroys that information, so never use it on production parts. UBI reserves a small percentage of PEBs to replace bad ones.
+
+**ECC (error-correcting code):** NAND cells flip bits as they age and under read and program disturb. The controller computes a code per data chunk (512 or 1024 bytes) and stores it in the OOB. On reads it corrects up to a number of bits per chunk and reports uncorrectable ones. The SAMA5D2 has a hardware engine, **PMECC**, which uses BCH codes. The required strength comes from the NAND datasheet, and the DTS carries it. **The ROM code, the bootloader and the kernel must all use the same ECC settings and OOB layout**, otherwise reads fail or return corrupted data. That is why the ROM expects a small header describing the ECC configuration for the first-stage image.
+
+### 21.3 NOR vs NAND, and how the kernel learns a SPI-NOR part (Q39)
+
+| Point | NOR | NAND |
+| --- | --- | --- |
+| Read access | Random, byte-addressable. Supports **execute in place** (XIP). | Page reads (2 to 16 KB). No XIP. |
+| Write | Program bits from 1 to 0 within an erased sector. Slow. | Program whole pages, in order. Faster per byte. |
+| Erase | Sectors (4 KB to 64 KB). Slow. | Blocks (128 KB to several MB). Fast per byte. |
+| Reliability | High. Usually no bad blocks, no ECC needed. | Needs ECC and bad-block management. Bit flips, read and program disturb. |
+| Endurance | About 100,000 cycles | SLC about 100,000, MLC far fewer |
+| Density and cost | Small (about 1 MB to 256 MB), costlier per byte | Large (hundreds of MB to GB), cheaper per byte |
+| Interface | SPI (1, 2 or 4 data lines), or parallel | Parallel (ONFI), or SPI-NAND |
+| Typical use | Bootloader, small firmware, configuration | Large root filesystem and data |
+
+**How the kernel identifies a SPI-NOR chip:**
+
+1. The DTS node under the SPI controller has `compatible = "jedec,spi-nor"`, `reg = <0>` (chip select), `spi-max-frequency`, and a `partitions` subnode with `fixed-partitions` giving names, offsets and sizes.
+2. The SPI-NOR core reads the **JEDEC ID** (command `0x9F`, which returns manufacturer, device type and capacity bytes).
+3. It looks that ID up in its table of known parts in `drivers/mtd/spi-nor/`. The entry gives size, sector size and capability flags (dual or quad read, 4 KB erase, and so on). Newer parts also publish **SFDP** (Serial Flash Discoverable Parameters), so the core can configure an unknown part generically.
+
+**What you did:** "The flash part used on our board was not in the kernel's table. I added its JEDEC ID, size, sector size and flags to the flash layer, carried as a quilt patch in our OpenWrt tree, and validated erase, read and write across the whole partition map." Validate with `cat /proc/mtd`, `flash_erase`, `flashcp`, `nandwrite` and `mtd_debug`. A table entry has this shape (the macros differ between kernel versions, so use your own patch as the reference):
+
+```c
+{ "vendor-part", INFO(0xef4017, 0, 64 * 1024, 128) },   /* JEDEC ID, extra ID bytes, sector size, sector count */
+```
+
+### 21.4 5G cellular modules: power sequencing and the USB `option` driver (Q41)
+
+**How the `option` driver binds by VID and PID:**
+
+- `drivers/usb/serial/option.c` holds a table of `struct usb_device_id`, each entry built with `USB_DEVICE(vendor, product)`. Some entries also match interface class, subclass and protocol (`USB_DEVICE_AND_INTERFACE_INFO`), and carry `.driver_info = RSVD(n)` to **reserve interface n** for another driver.
+- When a device is plugged in, the USB core compares its VID and PID (and interface info) with each driver's ID table. On a match it calls the driver's `probe`, which creates one serial port per bulk endpoint pair: `/dev/ttyUSB0` and up, typically for diagnostics, GPS (NMEA), the AT command port and the modem port.
+- A 5G module is a **composite device**. Besides serial ports it exposes a **network interface** (QMI, MBIM or ECM), which must be claimed by `qmi_wwan`, `cdc_mbim` or `cdc_ether`, not by `option`. That is what `RSVD()` is for.
+- **Quick test without rebuilding:** `echo "<vid> <pid>" > /sys/bus/usb-serial/drivers/option1/new_id`. Then make it permanent by adding the IDs to the table in a patch.
+
+**What re-enumeration looks like from the kernel (Q41):**
+
+1. The module resets or loses power, so the USB device **disconnects**. The hub reports a port change, and `dmesg` shows `USB disconnect, device number N`.
+2. The `option` driver's `disconnect()` runs, its ports go away, and the `ttyUSB` nodes disappear (`... converter now disconnected from ttyUSB0`).
+3. When the module boots again, the hub detects it, **resets the port**, assigns a **new device number**, reads the device and configuration descriptors (`new high-speed USB device number N+1`), and matches VID and PID again. `option` probes and creates new `ttyUSB` nodes.
+4. User space must **reopen** the port, because the old file descriptor is dead, and port numbering can change.
+
+**The control path you implemented (userspace, from the datasheet):**
+
+- **Power-on:** enable the module supply, wait the datasheet time, drive the **power-key** line to the required level for the required duration, release, then wait for the USB device to enumerate (poll for the `ttyUSB` node or `/sys/bus/usb/devices`).
+- **Power-off:** a graceful AT command or a power-key pulse, then wait until the device disappears.
+- **Reset line:** hold it for the datasheet minimum time to restart the module.
+- Hold the **datasheet timing** exactly. Too short a pulse is ignored. Too long can trigger a different action (for example power-off instead of reset).
+
+**How you recovered a hung module without a board power cycle:** a state machine that escalates: retry the AT command, then a software reset (`AT+CFUN=1,1`), then the hardware **reset line**, then the **power-key** sequence, each time waiting for re-enumeration. Alternatives are unbinding and rebinding the USB port, or toggling VBUS if it is GPIO-controlled. **Detect a hang** by an AT command timeout (no `OK`), a missing `ttyUSB` node, or USB errors in `dmesg` such as `error -71`.
+
+**Validation:** a script that cycles power and reset hundreds of times, records the enumeration time and success rate, and keeps the `dmesg` of any failure.
+
+**Follow-up: why in user space and not in the kernel?** The timing is milliseconds to seconds, not microseconds, so user space with libgpiod is simple and easy to change. In the kernel you could use the pwrseq, regulator or `reset-gpios` frameworks, which is cleaner for a fixed design.
+
+## 22. Gaps closed, one-line definitions, resume fixes, practice plan
+
+### 22.1 Q31: why `ioremap` with `readl` and `writel`, not a plain pointer
+
+- **Address space:** the kernel runs with the MMU on, so it uses virtual addresses. A device register has a **physical** address. `ioremap(phys, size)` creates a kernel virtual mapping for it and returns a `void __iomem *`. You cannot just cast a physical address to a pointer.
+- **Mapping attributes:** `ioremap` maps the region as **device memory**: uncached, no speculative reads, no write merging. If you used normal cached memory, a read of a status register could return a stale cached value, and writes could be delayed or merged.
+- **Why `readl`/`writel` and not `*ptr`:** they do a single access of exactly the right width, they cannot be removed or merged by the compiler, they convert **endianness** (device registers are often little-endian), and they include the **barriers** needed for device ordering. The `_relaxed` versions drop the barriers for speed.
+- **Bulk copies:** use `memcpy_toio` and `memcpy_fromio`, not `memcpy`.
+- **Annotations:** `__iomem` lets `sparse` catch a direct dereference.
+- **Good practice:** `devm_ioremap_resource()` also checks that nobody else claimed the same region, and unmaps automatically.
+
+```c
+void __iomem *base = devm_platform_ioremap_resource(pdev, 0);
+u32 v = readl(base + REG_CTRL);
+writel(v | CTRL_ENABLE, base + REG_CTRL);
+```
+
+### 22.2 Q34: sleeping, waking, `poll`, blocking vs non-blocking
+
+**Definition:** a wait queue is a list of tasks waiting for a condition. A reader sleeps on it, and the interrupt handler or writer wakes it when the condition becomes true.
+
+```c
+static DECLARE_WAIT_QUEUE_HEAD(wq);
+static bool data_ready;
+
+static ssize_t my_read(struct file *f, char __user *buf, size_t n, loff_t *pos)
+{
+    if (!READ_ONCE(data_ready)) {
+        if (f->f_flags & O_NONBLOCK)
+            return -EAGAIN;                                   /* non-blocking: do not wait */
+        if (wait_event_interruptible(wq, READ_ONCE(data_ready)))
+            return -ERESTARTSYS;                              /* a signal interrupted the sleep */
+    }
+    /* copy_to_user(...); */
+    WRITE_ONCE(data_ready, false);
+    return n;
+}
+
+static irqreturn_t my_isr(int irq, void *d)
+{
+    WRITE_ONCE(data_ready, true);
+    wake_up_interruptible(&wq);                               /* safe in interrupt context */
+    return IRQ_HANDLED;
+}
+
+static __poll_t my_poll(struct file *f, poll_table *wait)
+{
+    poll_wait(f, &wq, wait);                                  /* register on the queue, do not sleep here */
+    return READ_ONCE(data_ready) ? (EPOLLIN | EPOLLRDNORM) : 0;
+}
+```
+
+**How `wait_event_interruptible` works:** it puts the task on the queue and marks it sleeping, **re-checks the condition**, and only then calls `schedule()`. After each wake-up it checks again. Checking after joining the queue is what prevents a **lost wake-up** (the event arriving between the check and the sleep).
+
+**Blocking versus non-blocking I/O:**
+
+| Mode | When no data is ready |
+| --- | --- |
+| Blocking (default) | The call sleeps until data arrives (or a signal) |
+| Non-blocking (`O_NONBLOCK`) | Returns `-EAGAIN` at once |
+| `poll`, `select`, `epoll` | The application waits for **many** descriptors at once. The kernel calls your `.poll`, which registers the wait queue and returns a bit mask of what is ready. The same `wake_up` wakes the poller. |
+
+**Variants:** `wait_event_interruptible_timeout`, `wait_event_killable`, exclusive waiters (to avoid waking all sleepers), and `kill_fasync` for `SIGIO`. Do not sleep while holding a spinlock.
+
+### 22.3 One-line definitions (learn these as your "opening sentence")
+
+| Term | Say this |
+| --- | --- |
+| `volatile` | Tells the compiler the value can change outside the program's view, so it must perform every access in order and not optimize it away. |
+| `static` | Gives a variable lifetime of the whole program, and gives a global or function internal linkage, visible only in its file. |
+| `const` | A promise that the program will not modify the object through this name. |
+| Function pointer | A variable holding the address of a function, so the callee is chosen at run time. |
+| Structure padding | Unused bytes the compiler inserts so every member sits at its natural alignment. |
+| Endianness | The byte order of multi-byte values in memory: little-endian stores the least significant byte first. |
+| Memory leak | Allocated memory that is no longer reachable and never freed. |
+| Dangling pointer | A pointer to memory that was freed or went out of scope. |
+| Race condition | A bug where the result depends on the timing of concurrent accesses to shared data. |
+| Deadlock | Contexts waiting for each other's locks in a cycle, so none can proceed. |
+| Spinlock | A lock that busy-waits, for short critical sections in contexts that cannot sleep. |
+| Mutex | A sleeping lock with an owner, for longer critical sections in process context. |
+| Semaphore | A counter with a wait queue, for counting resources or signalling between contexts. |
+| Interrupt | An asynchronous hardware signal that makes the CPU run a handler and then resume. |
+| Top half and bottom half | The top half does the minimum inside the interrupt, and the bottom half does the rest later. |
+| DMA | A device moves data to or from RAM by itself, without the CPU copying it. |
+| Cache coherency | Making sure the CPU, the caches and the devices all see the same latest data. |
+| Memory barrier | An instruction or macro that forces earlier memory accesses to be seen before later ones. |
+| Device tree | A data structure describing hardware the kernel cannot discover on its own. |
+| Platform driver | A driver for a non-discoverable, memory-mapped SoC device, bound by `compatible` string. |
+| `probe()` | The function called when a driver matches a device, to initialize that one device. |
+| `ioremap` | Maps a device's physical registers into kernel virtual address space as uncached device memory. |
+| `copy_to_user` | The safe way to copy data from kernel memory to a user pointer, handling faults and checking the range. |
+| `kmalloc` / `vmalloc` | Physically contiguous small allocations from slab, versus virtually contiguous large allocations. |
+| `GFP_ATOMIC` | An allocation that never sleeps, for interrupt context or while holding a spinlock. |
+| `container_of` | Finds the address of the enclosing structure from a pointer to one of its members. |
+| Wait queue | A list of tasks sleeping until a condition becomes true. |
+| ROM code | Immutable code in the SoC that runs first and loads the next stage. |
+| SPL | A small first-stage bootloader that runs from SRAM and initializes DDR. |
+| ECC | Extra code bits stored with data that detect and correct bit errors. |
+| UBI | A layer that adds wear leveling, bad-block handling and volumes on top of raw NAND. |
+
+### 22.4 Resume fixes before you send it
+
+- **Typos from missing spaces and line breaks:** "aftertracing", "incorrectCRYPTO\_ALG\_ASYNC", "correctlyand", "interfaceGenerated", "throughstandard", "crosscompilation", "cross-compilation" split across lines.
+- **Skills line:** it ends with a dangling "kernel". Finish or delete it.
+- **Make the numbers match your answers:** about 37, 155 and 228 Mbit/s.
+- **Power-fail bullet:** make the last clause match exactly what you validated (see section 20.0).
+- **Match the story:** the resume says you ported the mainline 6.15 driver and fixed the two defects. Tell it in that order in the interview too.
+- **Keep the form consistent:** every bullet should be "did X, using Y, result Z".
+
+### 22.5 Practice plan
+
+1. **Write by hand, from memory, without looking:** reverse a linked list, ring buffer, binary search, bit macros, `memmove`, `container_of`, a char driver, a platform driver, and a threaded IRQ with a GPIO.
+2. **Speak, do not read:** pick 20 questions, set a 90-second timer, and answer aloud using the four beats (definition, how it works, your example, the catch). Record yourself and listen for rambling.
+3. **Draw four pictures until you can do them blind:** the boot flow, the interrupt path, the DMA ownership cycle, and the kernel memory layers.
+4. **Rehearse the three project stories** (EIP93, bring-up, power-fail) with their numbers, and say "I did" and "we did" correctly.
+5. **Say "I don't know" well:** practice the sentence "I haven't used that directly, here is what I know next to it".
+
+### 22.6 Questions to ask the panel
+
+- What does the team's driver stack look like, and which SoCs and kernel versions do you work with?
+- How do you test drivers: hardware-in-the-loop, simulation, continuous integration?
+- What would the first three months in this role look like?
+- How does the team split work between bring-up, drivers and validation?
+
+## 23. Storage team prep, part 1: stack, flash, boot media, MTD
+
+**How to position yourself:** you have hands-on experience with raw NAND, SPI-NOR and SPI-NAND, U-Boot flashing, MTD partitions and UBIFS. A kernel storage engineer will probe the layers between the flash chip and the filesystem. Own those layers: MTD, UBI, UBIFS and the boot flow. For eMMC and UFS you will not have shipped drivers, so know the concepts and say plainly where your hands-on experience is raw flash.
+
+### 23.1 Two storage stacks (draw this)
+
+| Layer | Raw flash path (what you used) | Managed flash and block path |
+| --- | --- | --- |
+| Application | `open`, `read`, `write` | Same |
+| VFS and page cache | Same | Same |
+| Filesystem | UBIFS, JFFS2, SquashFS | ext4, f2fs, erofs, SquashFS, FAT |
+| Translation layer | **UBI** (wear leveling, bad blocks, volumes), done by the **host kernel** | **FTL** inside the device controller (eMMC, SD, UFS, SSD) |
+| Kernel layer | **MTD** (raw flash read, write, erase) | **Block layer** (bio, request queues, I/O scheduler) |
+| Driver | NAND controller, SPI-NOR, SPI-NAND | MMC host (SDHCI), UFS host, NVMe |
+| Hardware | Raw NAND or NOR | eMMC, SD, UFS, SSD |
+
+**Say:** "The key difference is who manages the flash. With raw flash, the kernel does wear leveling, bad-block handling and ECC, through MTD and UBI. With managed flash like eMMC or UFS, the device's own controller does it in firmware and presents an ordinary block device."
+
+### 23.2 Flash fundamentals
+
+| Cell type | Bits per cell | Rough endurance (erase cycles) | Notes |
+| --- | --- | --- | --- |
+| SLC | 1 | tens of thousands | Fast, most reliable, costly |
+| MLC | 2 | a few thousand | Cheaper, needs stronger ECC |
+| TLC | 3 | about a thousand | Common in phones and SSDs |
+| QLC | 4 | hundreds | Densest, slowest writes |
+
+(Numbers are rough. Quote the datasheet if asked.)
+
+**Rules every flash device follows:**
+
+- **Erase before write.** A cell can only go from 1 to 0 by programming. Going back to 1 needs an **erase of a whole block**.
+- **Program a page at a time**, in order inside a block, and a page can be programmed only a limited number of times between erases.
+- **Wear:** every erase degrades the block. Blocks eventually go bad.
+- **Read disturb:** reading a page repeatedly slowly flips bits in neighbouring pages.
+- **Program disturb:** programming a page can disturb neighbours.
+- **Retention:** stored charge leaks over time, faster on worn blocks and at high temperature.
+- **Result:** bit flips are normal, so every NAND needs **ECC**, and the system needs **bad-block management** and **wear leveling**.
+
+**What an FTL (flash translation layer) does in eMMC, UFS and SSDs:** logical-to-physical address mapping, garbage collection (reclaiming blocks with stale pages), wear leveling, bad-block handling, ECC, over-provisioning (hidden spare capacity), `TRIM` or `discard` support, and often power-loss protection. **Write amplification** is the ratio of data physically written to data the host asked to write. Garbage collection raises it, and it shortens life.
+
+### 23.3 Boot flow by boot medium
+
+**Common idea:** the ROM code in the SoC knows how to read the **first** stage from the boot medium. Everything after that is software you control. The ROM's constraints (where it reads, which ECC it assumes) decide how you must lay out the first stage.
+
+| Medium | What the ROM does | Where the bootloader lives | How the kernel gets its rootfs |
+| --- | --- | --- | --- |
+| SPI-NOR | Starts at the reset vector in flash (execute in place), or copies a first stage into SRAM | At the start of flash, then U-Boot, environment, kernel and rootfs in partitions | SquashFS from an MTD partition plus a writable overlay (JFFS2 or UBIFS) |
+| Raw NAND | Reads the first stage from the first good blocks, using a fixed ECC setting that it expects (on the SAMA5D2, a header describes it) | First stage in the first blocks, **stored in several copies** because blocks can go bad. U-Boot and its environment follow. | UBI volumes holding kernel, DTB and a UBIFS root |
+| SPI-NAND | Similar to raw NAND, but the chip often has **on-die ECC**, which simplifies the ROM's job | As raw NAND | As raw NAND |
+| eMMC | Reads the first stage from a **boot partition** (`boot0` or `boot1`) or from the start of the user area, as configured in the chip's EXT\_CSD register | Boot partition, then GPT partitions in the user area | `root=/dev/mmcblkXpY` with ext4, or an initramfs |
+| SD card | Reads from fixed sector offsets, or a named file on a FAT partition | Raw sectors or a FAT boot partition | As eMMC |
+| UFS | Reads from a **boot LUN** | Boot LUN and GPT partitions. Typically with A/B slots on phones. | Partition labels, often with verified boot |
+
+**Raw NAND boot, step by step (your SAMA5D2 case):**
+
+1. ROM reads the first-stage image from the first good block(s) using the ECC configuration it expects.
+2. The first stage initializes DDR and loads U-Boot, trying the next copy if one is unreadable.
+3. U-Boot has its own NAND driver and **must use the same ECC and bad-block conventions** as the ROM and the kernel. Otherwise it reads corrupted data or erases markers.
+4. U-Boot reads its environment. The environment is stored redundantly in raw blocks, or inside a UBI volume.
+5. U-Boot attaches UBI (`ubi part rootfs_mtd`), then loads the kernel and DTB with `ubi read` or `ubifsload`.
+6. The kernel starts with `bootargs` such as `ubi.mtd=3 root=ubi0:rootfs rootfstype=ubifs rw`. It parses the DTB, probes the NAND controller, creates the MTD devices, **attaches UBI**, mounts UBIFS as root, and runs `init`.
+
+**eMMC details to know:**
+
+- **Hardware partitions:** `boot0`, `boot1` (small, often 4 MB, with a separate enable and read-only protection), **RPMB** (replay-protected memory block for secure counters and keys), and the **user area**.
+- **Configuration:** the EXT\_CSD register holds which boot partition is enabled, the boot bus width and timing. In U-Boot, `mmc partconf` and `mmc bootbus` change it.
+- **Linux view:** `/dev/mmcblk0`, `/dev/mmcblk0boot0` (read-only by default, unlock through sysfs `force_ro`), `/dev/mmcblk0rpmb`.
+- **Speed modes:** high speed, HS200 and HS400, selected in the DTS with properties like `mmc-hs200-1_8v` and `bus-width`.
+
+**Kernel command line items to know:** `root=`, `rootfstype=`, `rootwait` (wait for the storage device to appear, essential for MMC and USB which probe asynchronously), `ro` or `rw`, `ubi.mtd=`, `mtdparts=`, `init=`. With an **initramfs**, the kernel first runs a small RAM filesystem, which can find the real root (for example verify and mount it) and switch to it.
+
+**Secure and verified boot (likely at Qualcomm):** each stage verifies the signature of the next (ROM verifies the first stage, and so on to the kernel). The root filesystem can be protected with **dm-verity**, a block-level hash tree that detects any modified block at read time (Android's verified boot builds on it). If you worked on signature verification in U-Boot (checking an RSA-2048 signature over a SHA-256 hash of the image before running it), mention it here.
+
+### 23.4 MTD (Memory Technology Device) in depth
+
+**Definition:** MTD is the kernel's generic layer for raw flash. It exposes read, write and erase in terms of **erase blocks, pages and the OOB (spare) area**, and hides differences between NOR, NAND and SPI flash.
+
+**Core structure `struct mtd_info`:** `type` (NOR or NAND), `size`, `erasesize`, `writesize` (the minimum write unit, the page), `oobsize`, `oobavail` (spare bytes free for use), `ecc_strength`, `ecc_step_size`, and the operations `_read`, `_write`, `_erase`, `_block_isbad`, `_block_markbad`.
+
+**Hierarchy (say in order):**
+
+1. A **chip or controller driver** (a SPI-NOR driver, a raw NAND controller driver such as the Atmel NAND driver with PMECC, or a SPI-NAND driver) probes and registers an MTD device with `mtd_device_register()`.
+2. **Partitions** are created as child MTD devices from the DT `fixed-partitions` node or the `mtdparts=` command line.
+3. User space gets `/dev/mtdN` (a char device) and `/dev/mtdblockN`. In-kernel users (UBI, JFFS2) attach to the MTD device directly.
+
+**NAND core (`drivers/mtd/nand/raw/`):**
+
+- A `nand_chip` represents the chip, and a controller driver supplies the low-level operations (modern controllers implement `exec_op`).
+- **Detection:** read the chip ID or the ONFI or JEDEC parameter page to learn page size, block size, OOB size and ECC needs.
+- **ECC engine types:** on-host hardware (the SAMA5D2's PMECC, BCH codes), software ECC (Hamming or BCH computed by the CPU, slower), **on-die** ECC (inside the chip, common in SPI-NAND), or none. In the DTS: `nand-ecc-engine`, `nand-ecc-strength`, `nand-ecc-step-size`.
+- **Bad-block marker:** the factory marks a bad block by writing a non-0xFF byte in the OOB of the first or second page. The kernel scans for these at probe and builds a **bad-block table (BBT)** in RAM. It can also keep a BBT on the flash itself (`nand-on-flash-bbt`) to avoid rescanning.
+- **Return codes to remember:** `-EUCLEAN` means bit flips were found and corrected (the data is fine, but the block is ageing). `-EBADMSG` means an uncorrectable ECC error.
+
+**SPI-NAND (`drivers/mtd/nand/spi/`):** a NAND chip behind a SPI bus. A read is: `PAGE READ` into the chip's internal cache, poll a status register, then `READ FROM CACHE`. It usually has on-die ECC, and MTD sees it as ordinary NAND. In the DTS it is a SPI child node with `compatible = "spi-nand"` and partitions.
+
+**SPI-NOR (`drivers/mtd/spi-nor/`):** identified by JEDEC ID and SFDP (see 21.3). Things to mention: 4-byte addressing above 16 MB, quad I/O (`spi-rx-bus-width = <4>`), erase opcodes (4 KB, 32 KB, 64 KB), and block-protect locking.
+
+**Partitioning:**
+
+```dts
+partitions {
+    compatible = "fixed-partitions";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    partition@0       { label = "u-boot"; reg = <0x0 0x100000>; read-only; };
+    partition@100000  { label = "ubi";    reg = <0x100000 0x7f00000>; };
+};
+```
+
+Partitions **must start and end on erase-block boundaries**. The command-line form is `mtdparts=spi0.0:1m(boot),-(rootfs)`. U-Boot has its own `mtdparts`, and keeping U-Boot and kernel layouts identical is a common source of bugs.
+
+**User-space interface and tools:**
+
+| Item | Use |
+| --- | --- |
+| `/proc/mtd`, `/sys/class/mtd/mtdN/` | Partition list, `erasesize`, `writesize`, `oobsize`, `ecc_strength`, `bitflip_threshold` |
+| `/dev/mtdN` | Raw access with ioctls such as `MEMGETINFO`, `MEMERASE`, `MEMGETBADBLOCK` |
+| `/dev/mtdblockN` | Block emulation with **no wear leveling or bad-block handling**. Fine for a read-only SquashFS on NOR. Never write to NAND through it. |
+| `flash_erase`, `flashcp`, `nandwrite`, `nanddump`, `mtdinfo`, `nandtest`, `flash_speed` | mtd-utils |
+| `ubiattach`, `ubiformat`, `ubimkvol`, `ubinfo`, `mkfs.ubifs`, `ubinize` | UBI and UBIFS tools |
+
+**`nandwrite` vs `dd`:** `nandwrite` skips bad blocks and handles page alignment and OOB. `dd` onto a raw NAND device would write into bad blocks and break alignment.
+
+**`nand erase` vs `nand scrub` in U-Boot:** `nand erase` skips bad blocks. `nand scrub` erases everything including bad-block markers, which destroys the factory information. Avoid it on production parts.
+
+**NAND programming rules (say these):** erase before write, program a full page, program pages in order inside a block, a page has a limited number of partial programs (the NOP limit), never write across a known bad block, and use the ECC settings the datasheet requires.
+
+## 24. Storage team prep, part 2: UBI, UBIFS, block layer, eMMC and UFS, power loss, debug, Q&A
+
+### 24.0 What you can honestly claim (map your resume to storage)
+
+- **Raw NAND on the SAMA5D2:** built U-Boot, the kernel and a UBIFS root; generated the UBIFS and UBI images with geometry matched to the NAND (LEB and PEB sizes); programmed the first stage through SAM-BA; booted from NAND to Linux userspace.
+- **SPI-NAND:** interfaced a SPI-NAND to the SAMA5D2 by enabling the SPI controller and describing the chip and its partition layout in the device tree.
+- **SPI-NOR on the MT7621:** added a vendor flash part to the kernel's flash layer, configured partitions in the DTS, and validated erase, read and write across the whole map.
+- **U-Boot flashing:** a `firm` command that pulls an image over TFTP and writes it to the boot media.
+- **Say plainly:** "My hands-on work is on raw flash. For eMMC and UFS I know the architecture and the boot flow, but I have not written those drivers."
+
+### 24.1 UBI in depth
+
+**Definition:** UBI (Unsorted Block Images) is a volume manager for raw flash. It maps **logical** eraseblocks (LEBs) to **physical** eraseblocks (PEBs), and provides wear leveling, bad-block handling, volumes and atomic updates. Filesystems like UBIFS sit on top of UBI volumes and never see physical blocks.
+
+**On-flash layout of every PEB:**
+
+| Part | Content |
+| --- | --- |
+| EC header (erase counter header) | Magic, **erase counter** for this PEB, offsets of the VID header and data |
+| VID header (volume identifier header) | Volume ID, **LEB number**, sequence number, and for static volumes a data CRC. A PEB without a valid VID header is free. |
+| Data | The LEB content |
+
+Because two headers occupy the start of each PEB, **LEB size = PEB size minus the header space** (for example 128 KiB PEB and 2 KiB pages gives 126976 bytes).
+
+**Attach (say in order):**
+
+1. The kernel attaches UBI to an MTD partition, from the command line (`ubi.mtd=3`) or with `ubiattach`.
+2. UBI **scans every PEB**, reads its EC and VID headers, and builds the LEB-to-PEB map, erase counters and free and used lists in RAM.
+3. It reads the **layout (volume table)** volume, which is stored twice for safety, and creates the user volumes.
+4. It starts the background thread (`ubi_bgt0d`) for wear leveling and scrubbing.
+
+**Fastmap:** scanning all PEBs takes time proportional to flash size, which is slow on large NAND. **Fastmap** (Linux 3.7 and later) stores a checkpoint of the mapping, so attach reads a small area instead of scanning everything. It is optional (`CONFIG_MTD_UBI_FASTMAP`).
+
+**What UBI provides:**
+
+| Feature | How |
+| --- | --- |
+| **Wear leveling, dynamic** | New writes go to free PEBs with the **lowest erase counter** |
+| **Wear leveling, static** | If the gap between the most and least worn PEBs exceeds a threshold (default 4096), UBI moves **rarely changed data** off a low-wear PEB onto a worn one, so cold data does not hog fresh blocks |
+| **Bad-block handling** | UBI reserves a share of PEBs (default 20 per 1024). When an erase or write fails, it marks the PEB bad and remaps the LEB to a reserved one |
+| **Scrubbing** | A read that returns `-EUCLEAN` (bit flips corrected) makes UBI copy the data to a fresh PEB and erase the old one before the flips become uncorrectable. This is the answer to **read disturb** and retention loss |
+| **Atomic LEB change** | New content is written to a new PEB, then the map is switched. The CRC detects an interrupted change, so after a power cut you see all-old or all-new data, never a mixture |
+| **Volumes** | Up to 128 named volumes. **Dynamic** volumes are read and write (UBIFS uses these). **Static** volumes carry a CRC and are updated as a whole image (good for a read-only root) |
+| **Block access** | `ubiblock` gives a read-only block device on a volume, so a SquashFS can sit on UBI (`ubi.block=0,rootfs`) |
+
+**Useful tool facts:**
+
+- `ubiformat /dev/mtd3 -f rootfs.ubi` writes an image and **preserves erase counters**. `flash_erase` followed by `nandwrite` resets them, so UBI loses the wear history. Use `ubiformat` for production updates.
+- `ubiupdatevol` updates one volume atomically.
+- A healthy attach prints lines such as: physical and logical eraseblock size, VID header offset, good and bad PEB counts, max and mean erase counter, and the background thread started. Read them first when something fails.
+
+### 24.2 UBIFS in depth
+
+**Definition:** UBIFS is a flash filesystem that runs on a UBI volume. It is **journaling**, **write-back cached**, supports **compression**, and keeps its index on flash in a tree, so mount time does not grow with the size of the flash the way JFFS2 does.
+
+**On-flash areas (in order):**
+
+1. **Superblock** (first LEB).
+2. **Master area** (two LEBs, a redundant pair) that holds the pointer to the root of the index.
+3. **Log area**, which records which LEBs are currently journal heads ("buds").
+4. **LPT area** (LEB properties tree), which tracks free and dirty space per LEB for garbage collection.
+5. **Orphan area** for inodes deleted while still open.
+6. **Main area** with all data, inode, directory and index nodes.
+
+**Key ideas to say:**
+
+- **Nodes:** inode nodes, data nodes (up to 4 KiB each), directory-entry nodes, truncation nodes, and index nodes. Flash is only appended to, never rewritten in place.
+- **Wandering tree:** a change to a node means writing a new version, and so new versions of the index nodes above it, up to a new root. The master node points to the current root. Nothing is overwritten, which suits flash.
+- **Journal:** file changes are written to the journal first (fast, sequential). A **commit** periodically writes the updated index and resets the log.
+- **Power-cut recovery:** on an unclean mount, UBIFS **replays the journal** (the log and the buds) to rebuild the index state. The filesystem is always consistent. Data that was only in the page cache and never synced is lost.
+- **Write buffer:** NAND writes whole pages, so each journal head has a write buffer that gathers data until a full page is ready. `fsync` flushes it, padding the page if needed.
+- **Garbage collection:** uses the LPT to find LEBs with the most dirty (obsolete) space, copies the valid nodes elsewhere, and erases the LEB.
+- **Free-space budgeting:** because the compression ratio is unknown in advance, UBIFS assumes the worst. So `df` can show less space than you expect, and the filesystem can report "full" while data seems to remain. Keep some headroom.
+- **Compression:** per-node, chosen with the mount option `compr=` (none, lzo, zlib, zstd). Compression costs CPU, which matters on a slow core.
+
+**Mount flow for a root filesystem:** `root=ubi0:rootfs rootfstype=ubifs ubi.mtd=3`. The kernel attaches UBI to MTD partition 3, finds the volume named `rootfs`, then UBIFS reads the superblock and master node, replays the journal, and mounts.
+
+**Compare (a very common question):**
+
+| Filesystem | Designed for | Strength | Weakness |
+| --- | --- | --- | --- |
+| **UBIFS on UBI** | Raw NAND and NOR | Fast mount, scales, power-cut tolerant, wear leveling through UBI | Needs RAM and a minimum size; free-space accounting is conservative |
+| **JFFS2** | Raw flash, small | Simple, works without UBI | Mount scans the whole flash, slow and RAM heavy on large devices; poor scaling |
+| **SquashFS plus overlay** (OpenWrt style) | Read-only root plus writable layer | Small, robust, the read-only part cannot be corrupted | Needs a second filesystem for the writable layer |
+| **ext4** | Disks and managed flash (eMMC, SSD) | Mature, journaling | Not for raw NAND, since it has no wear leveling or bad-block handling |
+| **f2fs** | Managed flash (eMMC, UFS, SSD) | Log-structured, separates hot and cold data, friendly to the FTL, common on Android | Not for raw NAND |
+| **erofs** | Android read-only partitions | Compressed, fast random reads | Read-only |
+
+### 24.3 Block layer and page cache
+
+**Write path (say in order):**
+
+1. `write()` enters the VFS and the filesystem, which copies data into **page cache** pages and marks them **dirty**. The call returns. Nothing has reached the device yet.
+2. Later, **writeback** threads flush dirty pages, triggered by thresholds (`dirty_background_ratio`), age (`dirty_expire_centisecs`), or an explicit `fsync`, `fdatasync` or `sync`.
+3. The filesystem packs the pages into **`bio`** structures (a bio is an I/O request: a list of memory segments, a starting sector and a direction) and calls `submit_bio`.
+4. The **block layer** merges adjacent bios into **requests**, optionally orders them with an I/O scheduler, and dispatches them to the driver's `queue_rq`.
+5. The device completes the work and raises an interrupt. The driver finishes the request, `bio_endio` runs, and the pages are marked clean.
+
+**Read path:** page-cache lookup. On a miss, readahead builds bios, the device reads, and the completion wakes the waiting task.
+
+| Term | Meaning |
+| --- | --- |
+| **blk-mq** (multi-queue block layer) | Per-CPU software queues map to one or more hardware dispatch queues, so many CPUs can submit in parallel with little locking. Built for NVMe and fast UFS and eMMC. |
+| I/O schedulers | `none` (no reordering, usual for fast flash), `mq-deadline` (bounds latency), `kyber`, `bfq` (fairness). Flash has no seek time, so reordering matters little. |
+| `flush` and `FUA` | Flags asking the device to flush its volatile cache, or to make this write durable before completing. They give `fsync` its meaning. |
+| `discard` (TRIM) | Tells the device which blocks the filesystem no longer uses, so the FTL can reclaim them and keep write amplification low. |
+| `O_DIRECT` | Bypasses the page cache. |
+
+**Raw flash does not use the block layer.** UBIFS talks to UBI with LEB operations and has its own cache and write-back. That is why `blktrace` shows nothing for a UBIFS mount.
+
+### 24.4 MMC subsystem (eMMC and SD)
+
+- **Layers:** the block driver `mmc_blk`, then the **MMC core** (protocol: card initialization, EXT\_CSD read, mode switch), then a **host controller driver** (generic `sdhci`, or a vendor one such as `sdhci-of-at91` on the SAMA5D2 or `sdhci-msm` on Qualcomm).
+- **Features:** DMA (ADMA), **tuning** for HS200 and HS400 (the controller sends test patterns to find a good sampling point), voltage switching from 3.3 V to 1.8 V, **command queueing** (eMMC 5.1), cache control, **boot partitions**, **RPMB**, and health reporting.
+- **DTS properties:** `bus-width`, `non-removable`, `mmc-hs200-1_8v`, `mmc-hs400-1_8v`, `cap-mmc-hw-reset`, `vmmc-supply`, `vqmmc-supply`, `max-frequency`.
+- **Typical failures:** CRC errors and timeouts (bad signal quality or timing), tuning failures at high speed, voltage-switch problems. Fix by lowering the mode, checking the supplies and pin settings, then looking at the tuning window.
+- **Tools:** `mmc extcsd read /dev/mmcblk0` (from `mmc-utils`) shows the lifetime-estimate and pre-end-of-life fields, boot configuration and more. Debugfs `/sys/kernel/debug/mmc0/ios` shows the current bus settings.
+
+### 24.5 UFS and NVMe, briefly
+
+- **UFS:** a serial, high-speed interface (UniPro link over M-PHY lanes) that carries **SCSI commands** in UPIU packets. The kernel's `ufshcd` core registers a **SCSI host**, and each LUN appears as a SCSI disk (`/dev/sdX`) through the `sd` driver. Special LUNs include boot LUNs and RPMB. It has gears (link speeds), power states (Active, Hibern8), clock scaling, a Write Booster, and in UFS 4.0 multi-queue (MCQ). Qualcomm platforms use a vendor host glue driver.
+- **NVMe:** over PCIe, with paired submission and completion queues and doorbell registers, namespaces instead of LUNs, and no SCSI layer.
+- **Say:** "Compared with eMMC, UFS is full duplex, uses a SCSI-style command queue, and so reaches higher throughput and lower latency."
+
+### 24.6 Power-loss safety and firmware updates
+
+**Where data can be lost (from top to bottom):** application buffers, page cache (volatile), filesystem journal state, the **device's own write cache**, and the NAND itself, where an interrupted program leaves a partly written page. On **MLC** NAND there is also the **paired-page problem**: a power cut during the programming of an upper page can corrupt data in the lower page that was already stored.
+
+**Defences (say several):**
+
+- **`fsync`** on the file **and** its directory, and the **write-temp, `fsync`, `rename`** pattern for replacing a file atomically.
+- **Journaling or log-structured filesystems** (UBIFS journal, ext4 journal, f2fs) so structure stays consistent.
+- **UBI atomic LEB change** and CRCs for interrupted updates.
+- **Devices with power-loss protection** (capacitors) and correct use of **flush** commands.
+- **Read-only root** (SquashFS, `dm-verity`) with a small writable overlay, so critical files cannot be corrupted.
+- **Redundancy:** two copies of the bootloader environment, and **A/B slots** with boot counting and **rollback**.
+- **Reduce writes:** keep logs in `tmpfs` or rotate them, mount with `noatime`, and avoid frequent small writes. This extends flash life.
+
+**Safe firmware update (a likely design question):**
+
+1. Write the new image to the **inactive slot**.
+2. **Verify** its hash and signature before use.
+3. Switch the boot pointer **atomically** (a redundant environment, or a single LEB or block update).
+4. Boot the new slot with a **trial counter**. If it does not mark itself good, the bootloader **falls back** to the old slot.
+
+### 24.7 Debugging storage
+
+| Need | Tool |
+| --- | --- |
+| Partitions, geometry | `cat /proc/mtd`, `mtdinfo -a`, `ubinfo -a`, `/sys/class/mtd/mtdN/` |
+| Kernel messages | `dmesg`, filtered with \`grep -iE 'ubi |
+| Dump flash | `nanddump --bb=skipbad /dev/mtdN` |
+| MTD self-tests | Kernel test modules `mtd_readtest`, `mtd_pagetest`, `mtd_oobtest`, `mtd_nandecctest`, `mtd_nandbiterrs`, `mtd_speedtest`, `mtd_stresstest`, `mtd_torturetest` (load with the `dev=N` parameter) |
+| UBI and UBIFS state | `/sys/kernel/debug/ubi/`, `/sys/kernel/debug/ubifs/`, `/sys/class/ubi/` |
+| Block I/O | `iostat -x`, `blktrace` with `blkparse`, ftrace `block:*` events, `/proc/diskstats`, `/sys/block/<dev>/queue/` |
+| Benchmarks | `fio`, `flash_speed`, `dd` with `oflag=direct` |
+| Page cache state | `/proc/meminfo` (`Dirty`, `Writeback`), `vmstat` |
+| eMMC health | `mmc extcsd read` |
+
+**Error codes to recognise:** `-74` (`EBADMSG`) is an uncorrectable ECC error. `-117` (`EUCLEAN`) means bit flips were found and corrected. `I/O error, dev mmcblk0, sector N` is a block-layer failure.
+
+**How to debug "UBIFS fails to mount" (say in order):**
+
+1. Read the **first** error in `dmesg`, not the last.
+2. Check that the **MTD partition** is the intended one and aligned to eraseblocks. Compare the kernel's layout with U-Boot's.
+3. Compare **geometry**: does the UBI attach message show the PEB size, LEB size and VID header offset you built the image for?
+4. Compare **ECC settings** between U-Boot, the kernel and the ROM. A mismatch gives ECC errors or garbage.
+5. Check **bad-block counts** and whether the volume (`rootfs`) exists (`ubinfo -a`).
+6. Check that the image was written with `ubiformat` or `nandwrite`, not `dd`, and that nothing was written over bad blocks.
+7. Check for an interrupted write (power cut), and whether UBI reports a recovery.
+
+### 24.8 Likely questions with short answers
+
+| Question | Short answer |
+| --- | --- |
+| MTD versus a block device? | MTD exposes raw flash with erase blocks, pages, OOB and bad blocks. A block device is a randomly rewritable array of sectors, where the device hides flash details. |
+| Why not ext4 on raw NAND? | No erase-before-write handling, no wear leveling, no bad-block handling. Blocks would die early and bad blocks would corrupt data. |
+| What does UBI add over MTD? | Wear leveling across the whole device, bad-block handling, volumes, scrubbing and atomic updates. |
+| LEB versus PEB? | PEB is the physical erase block. LEB is the logical block UBI exposes, slightly smaller because of the two headers. |
+| Dynamic versus static wear leveling? | Dynamic spreads new writes over low-wear blocks. Static also relocates rarely changed data so those blocks take part in wear leveling. |
+| What if a block goes bad at runtime? | UBI marks the PEB bad and remaps the LEB to a reserved PEB. If the reserve runs out, the device goes read-only. |
+| What is read disturb and the fix? | Repeated reads flip bits in neighbouring pages. ECC corrects them, and UBI scrubs the block to fresh flash when it sees `-EUCLEAN`. |
+| Who computes ECC? | The on-host NAND controller engine (such as PMECC), software ECC in the kernel, or the chip itself (on-die ECC). The settings must match across ROM, U-Boot and kernel. |
+| What is the OOB area? | The spare bytes beside each page, holding ECC bytes, the bad-block marker, and a few free bytes. |
+| How does UBIFS survive a power cut? | Journal replay at mount, an index that is never overwritten in place, and UBI atomic LEB changes. Unsynced data in the page cache is lost. |
+| Why is UBIFS mount fast? | It replays only the journal and does not scan all the data. UBI attach scans PEBs unless fastmap is used. |
+| UBIFS versus JFFS2? | UBIFS keeps its index on flash and scales. JFFS2 scans everything at mount. |
+| What is an FTL and where is it? | The firmware inside eMMC, SD, UFS and SSD controllers that maps logical to physical blocks and does wear leveling, garbage collection and ECC. Raw NAND has none, so UBI plays that role. |
+| What is TRIM? | Tells the device which blocks are unused, so the FTL can reclaim them and lower write amplification. |
+| What is write amplification? | The ratio of data physically written to flash to data the host wrote. |
+| eMMC boot partitions? | `boot0` and `boot1`, small hardware partitions the ROM can read, selected in EXT\_CSD. Separate from the user area. |
+| What does `fsync` guarantee? | The file's data (and needed metadata) is on durable storage, which means flush or FUA commands reached the device. |
+| What is blk-mq? | The multi-queue block layer, with per-CPU submission queues mapped to hardware queues. |
+| SLC versus TLC? | SLC stores 1 bit per cell, faster and longer-lived. TLC stores 3, cheaper and denser, but slower, with lower endurance and stronger ECC needs. |
+| Safe firmware update? | A/B slots, verify the signature, switch the pointer atomically, trial boot with rollback. |
+| Why must U-Boot and the kernel agree on the NAND layout? | Both read and write the same blocks. Different ECC, OOB layout or partition offsets mean corrupted reads or destroyed bad-block markers. |
+| What if you don't know something? | "I haven't worked on that directly. The closest I have done is X, and I would start by reading Y." Then stop. |
