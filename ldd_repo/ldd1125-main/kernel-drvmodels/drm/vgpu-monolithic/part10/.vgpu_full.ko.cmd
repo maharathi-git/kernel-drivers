@@ -1,1 +1,0 @@
-savedcmd_vgpu_full.ko := ld -r -m elf_x86_64 -z noexecstack --no-warn-rwx-segments --build-id=sha1  -T /usr/src/linux-headers-6.17.0-1017-oem/scripts/module.lds -o vgpu_full.ko vgpu_full.o vgpu_full.mod.o .module-common.o
